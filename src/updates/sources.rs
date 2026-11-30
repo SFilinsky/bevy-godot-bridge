@@ -4,7 +4,9 @@ use crate::data::types::DtoOf;
 use crate::entities::metadata::EntityMeta;
 use crate::export::state::snapshots::SnapshotPair;
 use crate::updates::dispatcher::{ExportChangeSource, UpdateDispatcher};
-use crate::updates::subscriptions::{ExportValue, ExportValueBatch, UpdateSubscription};
+use crate::updates::subscriptions::{
+    ExportValue, ExportValueBatch, PreparedUpdateSubscription, UpdateSubscription,
+};
 use godot::builtin::{Array, Variant};
 use godot::classes::Node;
 #[cfg(any(debug_assertions, feature = "profiled-release"))]
@@ -219,6 +221,24 @@ impl<C: CombinedStateConfig> UpdatePayload for SourceValue<C> {
     }
 }
 
+pub fn prepare_source_subscription<C: CombinedStateConfig>(
+    host: Gd<Node>,
+    receiver: Gd<UpdateReceiver>,
+) -> Option<Gd<PreparedUpdateSubscription>> {
+    let mut delivery = UpdateDispatcher::resolve(&host)?;
+    let existing = delivery.bind().existing_value_batch::<SourceValue<C>>();
+    let batch = if let Some(existing) = existing {
+        existing
+    } else {
+        let mut changes = Vec::new();
+        let stores = C::Inputs::resolve(&host, &mut changes).ok()?;
+        delivery
+            .bind_mut()
+            .value_batch(move || source_batch::<C>(changes, stores))
+    };
+    batch.prepare_subscription(host, receiver)
+}
+
 pub fn subscribe_source<C: CombinedStateConfig>(
     host: Gd<Node>,
     entity: Gd<EntityMeta>,
@@ -242,6 +262,15 @@ fn connect<C: CombinedStateConfig>(
     receiver: Gd<UpdateReceiver>,
 ) -> Option<Gd<UpdateSubscription>> {
     // Validate the complete request before saving a connection or scheduling its first value.
+    let mut delivery = UpdateDispatcher::resolve(&host)?;
+    let existing = delivery.bind().existing_value_batch::<SourceValue<C>>();
+    if let Some(batch) = existing {
+        // Read through the already resolved, app-owned stores.
+        if !batch.reads_entity(id) {
+            return None;
+        }
+        return batch.subscribe_for(host, id, entity, receiver);
+    }
     let mut changes = Vec::new();
     let stores = match C::Inputs::resolve(&host, &mut changes) {
         Ok(stores) => stores,
@@ -254,15 +283,21 @@ fn connect<C: CombinedStateConfig>(
         report_state_error(C::Value::NAME, id, &error);
         return None;
     }
-    let mut delivery = UpdateDispatcher::resolve(&host)?;
-    let batch = delivery.bind_mut().value_batch(move || {
-        ExportValueBatch::new(&changes, move |id| match prepare::<C>(&stores, id) {
-            Ok(value) => Some(SourceValue::<C>(value)),
-            Err(error) => {
-                report_state_error(C::Value::NAME, id, &error);
-                None
-            }
-        })
-    });
+    let batch = delivery
+        .bind_mut()
+        .value_batch(move || source_batch::<C>(changes, stores));
     batch.subscribe_for(host, id, entity, receiver)
+}
+
+fn source_batch<C: CombinedStateConfig>(
+    changes: Vec<Gd<ExportChangeSource>>,
+    stores: <C::Inputs as StateInputs>::Stores,
+) -> ExportValueBatch<SourceValue<C>> {
+    ExportValueBatch::new(&changes, move |id| match prepare::<C>(&stores, id) {
+        Ok(value) => Some(SourceValue::<C>(value)),
+        Err(error) => {
+            report_state_error(C::Value::NAME, id, &error);
+            None
+        }
+    })
 }

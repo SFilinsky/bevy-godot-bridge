@@ -443,7 +443,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
             use bevy_godot4::export::profiling::{ExportProfile, Stage as ExportStage, measure as measure_export, query_iter};
             use godot::prelude::*;
             use godot::classes::Engine;
-            use std::collections::{HashMap, HashSet};
+            use std::collections::{HashMap, HashSet, VecDeque};
             use std::marker::PhantomData;
 
             #[allow(dead_code)]
@@ -570,6 +570,13 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 #[export]
                 #[var]
                 parent_path: NodePath,
+                #[export]
+                #[var]
+                prepared_reserve: i32,
+                reserve: PreparedViewReserve,
+                initial_preparation: bool,
+                performance_scope: u64,
+                pending_creations: VecDeque<(u64, i64, i64)>,
                 spawned_roots: HashMap<i64, Gd<Node>>,
                 entity_meta_cache: HashMap<i64, Gd<EntityMeta>>,
                 entity_registry: Option<Gd<EntityRegistry>>,
@@ -679,6 +686,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
                         return Some(meta);
                     }
 
+                    if self.prepared_reserve > 0 {
+                        return self.activate_prepared_view(entity_id);
+                    }
+
                     let Some(scene) = self.scene.as_ref() else {
                         return None;
                     };
@@ -687,7 +698,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
                         panic!("{} scene is invalid; set a valid `scene` on spawner", stringify!(#spawner_ident));
                     }
 
-                    let Some(instance) = scene.instantiate() else {
+                    let Some(instance) = measure_work(
+                        concat!(stringify!(#spawner_ident), ": instantiate scene"),
+                        || scene.instantiate(),
+                    ) else {
                         panic!("Failed to instantiate scene for {}", stringify!(#spawner_ident));
                     };
 
@@ -699,11 +713,39 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     let Some(mut parent) = self.parent_node() else {
                         return None;
                     };
-                    parent.add_child(&instance);
+                    measure_work(concat!(stringify!(#spawner_ident), ": attach scene"), || {
+                        parent.add_child(&instance);
+                    });
                     self.spawned_roots.insert(entity_id, instance.clone());
 
                     self.register_entity_meta(entity_id, meta.clone());
 
+                    self.entity_meta_cache.insert(entity_id, meta.clone());
+                    Some(meta)
+                }
+
+                fn prepare_view(&mut self) -> Option<PreparedViewSlot> {
+                    let scene = self.scene.as_ref()?.clone();
+                    let mut parent = self.parent_node()?;
+                    measure_work(concat!(stringify!(#spawner_ident), ": prepare view"), || {
+                        PreparedViewReserve::prepare(&scene, &mut parent)
+                    })
+                }
+
+                fn activate_prepared_view(&mut self, entity_id: i64) -> Option<Gd<EntityMeta>> {
+                    let slot = match self.reserve.take() {
+                        Some(view) => view,
+                        None => measure_work(concat!(stringify!(#spawner_ident), ": reserve miss"), || {
+                            self.prepare_view()
+                        })?,
+                    };
+                    let PreparedViewSlot { mut view, identity: mut meta } = slot;
+                    measure_work(concat!(stringify!(#spawner_ident), ": activate view"), || {
+                        meta.bind_mut().assign_entity_id(entity_id);
+                        self.register_entity_meta(entity_id, meta.clone());
+                        PreparedViewReserve::activate(&mut view, &meta);
+                    });
+                    self.spawned_roots.insert(entity_id, view.upcast());
                     self.entity_meta_cache.insert(entity_id, meta.clone());
                     Some(meta)
                 }
@@ -744,8 +786,9 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
                 fn cleanup_entity(&mut self, entity_id: i64) {
                     let mut custom_cleanup = false;
+                    let meta = self.entity_meta_cache.remove(&entity_id);
 
-                    if let Some(mut meta) = self.entity_meta_cache.remove(&entity_id) {
+                    if let Some(mut meta) = meta.as_ref().cloned() {
                         if meta.is_instance_valid() {
                             custom_cleanup = meta.bind().is_custom_cleanup_enabled();
                             meta.bind_mut().cancel_updates();
@@ -755,11 +798,35 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
                     self.unregister_entity_meta(entity_id);
 
-                    if let Some(mut root) = self.spawned_roots.remove(&entity_id) {
-                        if root.is_instance_valid() && !custom_cleanup {
+                    if let Some(root) = self.spawned_roots.remove(&entity_id) {
+                        if !root.is_instance_valid() {
+                            return;
+                        }
+                        // A view that owns its destruction must finish it before leaving.
+                        if !custom_cleanup && self.prepared_reserve > 0 {
+                            if let (Ok(mut view), Some(meta)) = (root.clone().try_cast::<PreparedEntityView>(), meta) {
+                                let keep_view = self.reserve.available() < self.prepared_reserve as usize;
+                                measure_work(concat!(stringify!(#spawner_ident), ": release view"), || {
+                                    PreparedViewReserve::release(&mut view, meta);
+                                    if keep_view {
+                                        self.reserve.park(view);
+                                    }
+                                });
+                                if keep_view {
+                                    return;
+                                }
+                            }
+                        }
+                        if !custom_cleanup {
+                            let mut root = root;
                             root.queue_free();
                         }
                     }
+                }
+
+                #[func]
+                fn get_prepared_view_count(&self) -> i32 {
+                    self.reserve.available() as i32
                 }
 
                 #[func]
@@ -773,14 +840,19 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
                 #[func]
                 fn _on_created(&mut self, entity_id: i64, revision: i64) {
-                    if self.ensure_spawned_entity_meta(entity_id).is_none() {
-                        return;
-                    }
-                    self.signals().on_spawned().emit(entity_id, revision);
+                    // The game has already created the entity. Its view can enter on the next frame.
+                    self.pending_creations
+                        .push_back((Engine::singleton().get_process_frames(), entity_id, revision));
+                    self.base_mut().set_process(true);
                 }
 
                 #[func]
                 fn _on_removed(&mut self, entity_id: i64) {
+                    // An entity that vanishes before its view is ready has nothing to remove.
+                    self.pending_creations.retain(|&(_, id, _)| id != entity_id);
+                    if !self.spawned_roots.contains_key(&entity_id) {
+                        return;
+                    }
                     self.cleanup_entity(entity_id);
                     self.signals().on_despawned().emit(entity_id);
                 }
@@ -792,6 +864,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     Self {
                         scene: None,
                         parent_path: NodePath::default(),
+                        prepared_reserve: 0,
+                        reserve: PreparedViewReserve::default(),
+                        initial_preparation: true,
+                        performance_scope: 0,
+                        pending_creations: VecDeque::new(),
                         spawned_roots: HashMap::new(),
                         entity_meta_cache: HashMap::new(),
                         entity_registry: None,
@@ -802,6 +879,9 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 }
 
                 fn ready(&mut self) {
+                    self.initial_preparation = true;
+                    let prepare = self.prepared_reserve > 0;
+                    self.base_mut().set_process(prepare);
                     let host = self.base().clone().upcast::<Node>();
                     let Ok(mut owner) = BevyApp::resolve(&host) else {
                         panic!("{} failed to connect: BevyApp node is missing", stringify!(#spawner_ident));
@@ -809,6 +889,9 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     let Some(mut exporter) = owner.try_get_node_as::<#exporter_ident>(stringify!(#exporter_ident)) else {
                         panic!("{} failed to connect: {} node is missing", stringify!(#spawner_ident), stringify!(#exporter_ident));
                     };
+                    // Consume the previous frame's requests before Bevy starts this frame's work.
+                    self.base_mut().set_process_priority(owner.get_process_priority().saturating_sub(1));
+                    self.performance_scope = owner.bind().performance_scope_id();
 
                     let owner_node: Gd<Node> = owner.clone().upcast();
                     self.entity_registry = EntityRegistry::resolve(&owner_node);
@@ -836,6 +919,48 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     if !exporter.is_connected("on_removed", &removed) {
                         exporter.connect("on_removed", &removed);
                     }
+                }
+
+                fn process(&mut self, _delta: f64) {
+                    let _scope = enter_app_scope(self.performance_scope);
+                    let frame = Engine::singleton().get_process_frames();
+                    let target = self.prepared_reserve.max(0) as usize;
+                    let preparing_level = self.initial_preparation;
+                    let mut activated = false;
+                    while let Some(&(published_frame, entity_id, revision)) = self.pending_creations.front() {
+                        if published_frame >= frame {
+                            break;
+                        }
+                        self.pending_creations.pop_front();
+                        if self.ensure_spawned_entity_meta(entity_id).is_some() {
+                            self.signals().on_spawned().emit(entity_id, revision);
+                            activated = true;
+                        }
+                    }
+                    // Prepare the initial reserve during level setup. Later, spread new views
+                    // over quiet frames and leave room for views returned by deaths.
+                    let ready_target = if preparing_level { target } else { target.div_ceil(2) };
+                    if !activated && self.pending_creations.is_empty() {
+                        let missing = ready_target.saturating_sub(self.reserve.available());
+                        let to_prepare = if preparing_level { missing } else { missing.min(1) };
+                        for _ in 0..to_prepare {
+                            let Some(view) = self.prepare_view() else {
+                                godot_error!("{} needs a PreparedEntityView scene for its reserve", stringify!(#spawner_ident));
+                                self.base_mut().set_process(false);
+                                return;
+                            };
+                            self.reserve.put(view);
+                        }
+                        self.initial_preparation = false;
+                    }
+                    if self.pending_creations.is_empty() && self.reserve.available() >= ready_target {
+                        self.base_mut().set_process(false);
+                    }
+                }
+
+                fn exit_tree(&mut self) {
+                    self.pending_creations.clear();
+                    self.reserve.clear();
                 }
             }
 

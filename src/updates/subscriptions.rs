@@ -95,6 +95,24 @@ impl Drop for UpdateSubscription {
     }
 }
 
+type AttachPrepared = Box<dyn FnOnce(Gd<EntityMeta>) -> Option<Gd<UpdateSubscription>>>;
+
+/// Owns a validated receiver until a prepared view receives its entity.
+#[derive(GodotClass)]
+#[class(init, base=RefCounted)]
+pub struct PreparedUpdateSubscription {
+    attach: Option<AttachPrepared>,
+    base: Base<RefCounted>,
+}
+
+#[godot_api]
+impl PreparedUpdateSubscription {
+    #[func]
+    fn bind_entity(&mut self, entity: Gd<EntityMeta>) -> Option<Gd<UpdateSubscription>> {
+        self.attach.take()?(entity)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Binding<T: ExportValue> {
     owner: Gd<Node>,
@@ -220,13 +238,42 @@ impl<T: ExportValue> ExportValueBatch<T> {
     ) -> Option<Gd<UpdateSubscription>> {
         let (binding, subscription) =
             Binding::subscribe(owner, entity, receiver, self.cleanup_pending.clone())?;
+        self.insert_binding(entity_id, binding);
+        Some(subscription)
+    }
+
+    pub(crate) fn prepare_subscription(
+        self: &Rc<Self>,
+        owner: Gd<Node>,
+        receiver: Gd<UpdateReceiver>,
+    ) -> Option<Gd<PreparedUpdateSubscription>> {
+        let (mut binding, subscription) =
+            Binding::subscribe(owner, None, receiver, self.cleanup_pending.clone())?;
+        let batch = self.clone();
+        let mut prepared = PreparedUpdateSubscription::new_gd();
+        prepared.bind_mut().attach = Some(Box::new(move |entity| {
+            let id = entity.bind().entity_id;
+            binding.entity = Some(entity);
+            if !binding.is_active() || !batch.reads_entity(id) {
+                return None;
+            }
+            batch.insert_binding(id, binding);
+            Some(subscription)
+        }));
+        Some(prepared)
+    }
+
+    fn insert_binding(&self, entity_id: i64, binding: Binding<T>) {
         self.binding_map
             .borrow_mut()
             .entry(entity_id)
             .or_default()
             .push(binding);
         self.changed_list.borrow_mut().push(entity_id);
-        Some(subscription)
+    }
+
+    pub(crate) fn reads_entity(&self, id: i64) -> bool {
+        (self.read)(id).is_some()
     }
 }
 
@@ -332,19 +379,24 @@ pub(crate) struct ValueBatchRegistry {
 }
 
 impl ValueBatchRegistry {
+    pub(crate) fn get<T: ExportValue>(&self) -> Option<Rc<ExportValueBatch<T>>> {
+        self.typed_map.get(&TypeId::of::<T>()).map(|batch| {
+            batch
+                .clone()
+                .downcast::<ExportValueBatch<T>>()
+                .unwrap_or_else(|_| unreachable!("type key matches batch"))
+        })
+    }
+
     pub(crate) fn get_or_insert<T: ExportValue>(
         &mut self,
         create: impl FnOnce() -> ExportValueBatch<T>,
     ) -> Rc<ExportValueBatch<T>> {
-        let key = TypeId::of::<T>();
-        if let Some(batch) = self.typed_map.get(&key) {
-            return batch
-                .clone()
-                .downcast::<ExportValueBatch<T>>()
-                .unwrap_or_else(|_| unreachable!("type key matches batch"));
+        if let Some(batch) = self.get::<T>() {
+            return batch;
         }
         let batch = Rc::new(create());
-        self.typed_map.insert(key, batch.clone());
+        self.typed_map.insert(TypeId::of::<T>(), batch.clone());
         let delivery: Rc<dyn ValueDelivery> = batch.clone();
         self.delivery_list.push(Rc::downgrade(&delivery));
         batch

@@ -26,6 +26,7 @@ use godot::prelude::{GodotClass, godot_api};
 
 use crate::app::BevyApp;
 use crate::performance::layer::enter_app_scope;
+use crate::scene::node_registry::NodeRegistry;
 use crate::scene::registration::{child_services, register_store_on_entry};
 observe! {
     use std::time::Instant;
@@ -123,8 +124,13 @@ impl UpdateDispatcher {
     }
     /// Find delivery without borrowing Bevy, including while a new scene becomes ready.
     pub fn resolve(host: &Gd<Node>) -> Option<Gd<Self>> {
-        let app = BevyApp::resolve(host).ok()?;
-        let mut nodes = child_services::<Self>(app.upcast::<Node>());
+        let app = BevyApp::resolve(host).ok()?.upcast::<Node>();
+        // The app validates this unique authored service on entry. Normal
+        // subscriptions can use its registration without scanning siblings.
+        if let Ok(Some(delivery)) = NodeRegistry::find_owned_singleton::<Self>(&app) {
+            return Some(delivery);
+        }
+        let mut nodes = child_services::<Self>(app);
         assert!(
             nodes.len() == 1,
             "BevyApp needs exactly one authored export delivery child"
@@ -137,6 +143,10 @@ impl UpdateDispatcher {
         create: impl FnOnce() -> ExportValueBatch<T>,
     ) -> Rc<ExportValueBatch<T>> {
         self.value_batches.get_or_insert(create)
+    }
+
+    pub(crate) fn existing_value_batch<T: ExportValue>(&self) -> Option<Rc<ExportValueBatch<T>>> {
+        self.value_batches.get::<T>()
     }
     /// Register an ordered stream. Unlike state, repeated occurrences are never merged.
     pub fn occurrence_stream<T: ExportValue>(&mut self) -> Rc<OccurrenceStream<T>> {

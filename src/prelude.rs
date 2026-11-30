@@ -19,6 +19,7 @@ pub use crate::debug::heatmap::subsystem::{DebugHeatmapSubsystem, HeatmapConfig}
 pub use crate::debug::paths::subsystem::{DebugPathSubsystem, PathConfig};
 pub use crate::debug::plugins::DebugVisualizationPlugin;
 pub use crate::entities::metadata::EntityMeta;
+pub use crate::entities::prepared_view::{PreparedEntityView, PreparedViewReserve, PreparedViewSlot};
 pub use crate::entities::registry::EntityRegistry;
 pub use crate::export::publication::ExportPublication;
 pub use crate::export::queues::source::QueueSource;
@@ -33,7 +34,7 @@ pub use crate::import::{
     subsystems::IdentitySubsystem,
 };
 pub use crate::performance::layer::{
-    MeasurementTimer, clear_benchmark_capture_gameplay_phase_for_current_scope, measure_work,
+    MeasurementTimer, clear_benchmark_capture_gameplay_phase_for_current_scope, enter_app_scope, measure_work,
     measurements_enabled, record_detail_duration_for_current_scope,
     record_system_duration_for_current_scope,
     set_benchmark_capture_gameplay_phase_for_current_scope,
@@ -51,10 +52,12 @@ pub use crate::updates::dispatcher::{ExportChangeSource, UpdateDispatcher};
 pub use crate::updates::occurrences::OccurrenceStream;
 pub use crate::updates::sources::{
     CombinedStateConfig, ExportConfig, ExportState, Optional, Required, RequiredPair, StateInput,
-    StateInputs, StateMappingFn, StateReadError, read_combined_state, report_state_error,
-    subscribe_source, subscribe_source_id,
+    StateInputs, StateMappingFn, StateReadError, prepare_source_subscription, read_combined_state,
+    report_state_error, subscribe_source, subscribe_source_id,
 };
-pub use crate::updates::subscriptions::{ExportValue, ExportValueBatch, UpdateSubscription};
+pub use crate::updates::subscriptions::{
+    ExportValue, ExportValueBatch, PreparedUpdateSubscription, UpdateSubscription,
+};
 pub use bevy_godot4_proc_macros::bridge_dto;
 pub use bevy_godot4_proc_macros::{
     action_pipeline, bevy_app_profiles, combined_state, export_composed, export_queue,
