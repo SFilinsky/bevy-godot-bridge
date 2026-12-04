@@ -19,7 +19,9 @@ pub use crate::debug::heatmap::subsystem::{DebugHeatmapSubsystem, HeatmapConfig}
 pub use crate::debug::paths::subsystem::{DebugPathSubsystem, PathConfig};
 pub use crate::debug::plugins::DebugVisualizationPlugin;
 pub use crate::entities::metadata::EntityMeta;
-pub use crate::entities::prepared_view::{PreparedEntityView, PreparedViewReserve, PreparedViewSlot};
+pub use crate::entities::prepared_view::{
+    PreparedEntityView, PreparedViewReserve, PreparedViewSlot,
+};
 pub use crate::entities::registry::EntityRegistry;
 pub use crate::export::publication::ExportPublication;
 pub use crate::export::queues::source::QueueSource;
@@ -34,8 +36,8 @@ pub use crate::import::{
     subsystems::IdentitySubsystem,
 };
 pub use crate::performance::layer::{
-    MeasurementTimer, clear_benchmark_capture_gameplay_phase_for_current_scope, enter_app_scope, measure_work,
-    measurements_enabled, record_detail_duration_for_current_scope,
+    MeasurementTimer, clear_benchmark_capture_gameplay_phase_for_current_scope, enter_app_scope,
+    measure_work, measurements_enabled, record_detail_duration_for_current_scope,
     record_system_duration_for_current_scope,
     set_benchmark_capture_gameplay_phase_for_current_scope,
     set_benchmark_capture_phase_for_current_scope, set_benchmark_capture_phase_for_scope,

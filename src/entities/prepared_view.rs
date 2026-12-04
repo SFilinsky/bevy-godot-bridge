@@ -40,10 +40,7 @@ impl PreparedViewSlot {
 }
 
 impl PreparedViewReserve {
-    pub fn prepare(
-        scene: &Gd<PackedScene>,
-        parent: &mut Gd<Node>,
-    ) -> Option<PreparedViewSlot> {
+    pub fn prepare(scene: &Gd<PackedScene>, parent: &mut Gd<Node>) -> Option<PreparedViewSlot> {
         let root = scene.instantiate()?;
         let mut view = match root.try_cast::<PreparedEntityView>() {
             Ok(view) => view,
