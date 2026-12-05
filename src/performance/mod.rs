@@ -18,6 +18,7 @@
 //! another timer. Details remain visible with `included_in_cpu_total: false`;
 //! never add them to their surrounding timer again.
 
+pub(crate) mod frame_measurements;
 mod measurement_gate;
 pub(crate) mod update_snapshot;
 observe! { pub(crate) mod update_history; }

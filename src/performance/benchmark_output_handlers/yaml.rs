@@ -5,7 +5,7 @@ observe! {
 use super::BenchmarkOutputHandler;
 use crate::performance::benchmark::{
     BenchmarkAggregateReport, BenchmarkFrameReport, BenchmarkGameplayStateReport,
-    BenchmarkPhaseReport, BenchmarkReport, BenchmarkSystemReportStats, FramePacing,
+    BenchmarkPhaseReport, BenchmarkReport, BenchmarkSystemReportStats, FramePacing, FrameTiming,
 };
 use std::fs;
 use std::path::Path;
@@ -24,7 +24,7 @@ impl BenchmarkOutputHandler for YamlBenchmarkOutputHandler {
 
 fn build_yaml_report(report_data: &BenchmarkReport) -> String {
     let mut report = String::new();
-    report.push_str("schema: 2\nbenchmark:\n");
+    report.push_str("schema: 3\nbenchmark:\n");
     report.push_str("  cpu_time_scope: recorded_non_overlapping_work\n");
     report.push_str(&format!(
         "  scene_id: \"{}\"\n",
@@ -194,6 +194,39 @@ fn write_frame_report(report: &mut String, frames: &BenchmarkFrameReport, indent
     let updates = &frames.fixed_simulation_update_cost;
     report.push_str(&format!("{nested_indent}count: {}\n", updates.count));
     write_tail(report, updates, &nested_indent, "update");
+    if frames.slowest_frame_list.is_empty() {
+        report.push_str(&format!("{indent}slowest_frames: []\n"));
+        return;
+    }
+    report.push_str(&format!("{indent}slowest_frames:\n"));
+    for frame in &frames.slowest_frame_list {
+        write_slow_frame(report, frame, &nested_indent);
+    }
+}
+
+fn write_slow_frame(report: &mut String, frame: &FrameTiming, indent: &str) {
+    report.push_str(&format!(
+        "{indent}- process_frame: {}\n{indent}  frame_ms: {:.6}\n",
+        frame.process_frame, frame.wall_ms,
+    ));
+    let update = frame.measurements.update;
+    let delivery = frame.measurements.delivery;
+    let steps = update.map_or_else(|| "null".to_owned(), |value| value.fixed_steps.to_string());
+    report.push_str(&format!("{indent}  fixed_steps: {steps}\n"));
+    for (name, milliseconds) in [
+        ("bevy_update_ms", update.map(|value| value.milliseconds)),
+        (
+            "godot_delivery_ms",
+            delivery.map(|value| value.milliseconds),
+        ),
+        (
+            "delivery_queue_wait_ms",
+            delivery.map(|value| value.queue_wait_usec as f64 / 1000.0),
+        ),
+    ] {
+        let value = milliseconds.map_or_else(|| "null".to_owned(), |value| format!("{value:.6}"));
+        report.push_str(&format!("{indent}  {name}: {value}\n"));
+    }
 }
 
 fn write_frame_pacing(report: &mut String, pacing: &FramePacing, indent: &str) {

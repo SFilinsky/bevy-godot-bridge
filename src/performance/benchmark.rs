@@ -5,7 +5,6 @@ use crate::app::BevyApp;
 use std::time::Instant;
 observe! {
     use super::layer::measure_for_scope;
-    use super::update_history::Sample;
     use super::measurement_gate::collecting;
     use super::memory::{MemoryReport, Window};
     use super::startup::take_memory_window;
@@ -15,6 +14,7 @@ observe! {
 }
 use super::benchmark_output_handlers::{BenchmarkOutputHandler, YamlBenchmarkOutputHandler};
 use super::dto::{PerformanceMetrics, SystemPerformanceEntryDto};
+use super::frame_measurements::FrameMeasurements;
 use super::layer::{
     AppScopeId, BenchmarkInvocationSample, BenchmarkPhaseKey, BenchmarkSystemSamples,
     GLOBAL_APP_SCOPE_ID, begin_benchmark_capture_for_scope, benchmark_capture_phase_key_for_scope,
@@ -136,15 +136,10 @@ impl BenchmarkSystemReportStats {
 
 /// One complete Godot loop, with an update from this app if one was observed.
 #[derive(Clone, Copy)]
-struct FrameTiming {
-    wall_ms: f64,
-    bevy_update: Option<BevyUpdateTiming>,
-}
-
-#[derive(Clone, Copy)]
-struct BevyUpdateTiming {
-    elapsed_ms: f64,
-    ran_fixed_simulation: bool,
+pub(crate) struct FrameTiming {
+    pub(crate) process_frame: u64,
+    pub(crate) wall_ms: f64,
+    pub(crate) measurements: FrameMeasurements,
 }
 
 struct BenchmarkPhaseFrameSample {
@@ -179,6 +174,7 @@ pub(crate) struct BenchmarkFrameReport {
     pub(crate) without_fixed_simulation: FramePacing,
     pub(crate) fixed_simulation_update_cost: FramePacing,
     pub(crate) without_observed_update: usize,
+    pub(crate) slowest_frame_list: Vec<FrameTiming>,
 }
 
 impl BenchmarkFrameReport {
@@ -188,15 +184,27 @@ impl BenchmarkFrameReport {
         let mut other_interval_ms_list = Vec::new();
         let mut fixed_update_ms_list = Vec::new();
         let mut without_observed_update = 0;
+        let mut slowest_frame_list: Vec<FrameTiming> = Vec::new();
         for frame in frame_list {
             interval_ms_list.push(frame.wall_ms);
-            match frame.bevy_update {
-                Some(update) if update.ran_fixed_simulation => {
+            match frame.measurements.update {
+                Some(update) if update.fixed_steps > 0 => {
                     fixed_interval_ms_list.push(frame.wall_ms);
-                    fixed_update_ms_list.push(update.elapsed_ms);
+                    fixed_update_ms_list.push(update.milliseconds);
                 }
                 Some(_) => other_interval_ms_list.push(frame.wall_ms),
                 None => without_observed_update += 1,
+            }
+            // Keep a small set of real examples alongside the distribution.
+            const SLOWEST_FRAME_COUNT: usize = 10;
+            if slowest_frame_list.len() < SLOWEST_FRAME_COUNT
+                || slowest_frame_list
+                    .last()
+                    .is_some_and(|last| frame.wall_ms > last.wall_ms)
+            {
+                slowest_frame_list.push(frame);
+                slowest_frame_list.sort_by(|left, right| right.wall_ms.total_cmp(&left.wall_ms));
+                slowest_frame_list.truncate(SLOWEST_FRAME_COUNT);
             }
         }
         Self {
@@ -205,6 +213,7 @@ impl BenchmarkFrameReport {
             without_fixed_simulation: FramePacing::from_intervals(&other_interval_ms_list),
             fixed_simulation_update_cost: FramePacing::from_intervals(&fixed_update_ms_list),
             without_observed_update,
+            slowest_frame_list,
         }
     }
 }
@@ -293,8 +302,7 @@ pub struct BenchmarkSceneDirector {
     metrics: Option<Gd<PerformanceMetrics>>,
     elapsed_seconds: f64,
     bevy_app: Option<Gd<BevyApp>>,
-    previous_frame_start: Option<(Instant, BenchmarkPhaseKey)>,
-    previous_update_sequence: Option<u64>,
+    previous_frame_start: Option<(Instant, BenchmarkPhaseKey, u64)>,
     phase_frame_sample_list: Vec<BenchmarkPhaseFrameSample>,
     metrics_refresh_count: u64,
     is_running: bool,
@@ -341,7 +349,6 @@ impl INode for BenchmarkSceneDirector {
             elapsed_seconds: 0.0,
             bevy_app: None,
             previous_frame_start: None,
-            previous_update_sequence: None,
             phase_frame_sample_list: Vec::new(),
             metrics_refresh_count: 0,
             is_running: false,
@@ -431,7 +438,6 @@ impl BenchmarkSceneDirector {
         self.elapsed_seconds = 0.0;
         self.bevy_app = BevyApp::resolve(&self.base().clone()).ok();
         self.previous_frame_start = None;
-        self.previous_update_sequence = None;
         self.phase_frame_sample_list.clear();
         self.metrics_refresh_count = 0;
         self.is_running = true;
@@ -525,27 +531,25 @@ impl BenchmarkSceneDirector {
         }
         let now = Instant::now();
         let phase_key = self.current_phase_key();
-        let previous = self.previous_frame_start.replace((now, phase_key));
+        let process_frame = Engine::singleton().get_process_frames();
+        let previous = self
+            .previous_frame_start
+            .replace((now, phase_key, process_frame));
 
-        // A new update must have finished between these two frame boundaries.
-        // Leave missing observations unknown, for example when the app is stopped.
-        #[cfg(not(any(
-            all(debug_assertions, feature = "dev-observability"),
-            feature = "profiled-release"
-        )))]
-        let bevy_update = None;
-        observe! {
-            let latest = self.bevy_app.as_ref().and_then(|app| app.bind().latest_update_timing());
-            let bevy_update = update_in_interval(&mut self.previous_update_sequence, latest);
-        }
-
-        if let Some((started, phase_key)) = previous {
+        if let Some((started, phase_key, process_frame)) = previous {
+            // Measurements belong to the interval that just ended, even if an app skipped a frame.
+            let measurements = self
+                .bevy_app
+                .as_ref()
+                .map(|app| app.bind().measurements_for_frame(process_frame))
+                .unwrap_or_default();
             self.phase_frame_sample_list
                 .push(BenchmarkPhaseFrameSample {
                     phase_key,
                     timing: FrameTiming {
+                        process_frame,
                         wall_ms: now.duration_since(started).as_secs_f64() * 1_000.0,
-                        bevy_update,
+                        measurements,
                     },
                 });
         }
@@ -804,22 +808,6 @@ impl BenchmarkSceneDirector {
     fn current_phase_key(&self) -> BenchmarkPhaseKey {
         benchmark_capture_phase_key_for_scope(self.performance_scope_id).unwrap_or_else(|| {
             BenchmarkPhaseKey::from_lifecycle_phase_name(self.initial_phase_name.to_string())
-        })
-    }
-}
-
-observe! {
-    fn update_in_interval(
-        previous_sequence: &mut Option<u64>,
-        latest: Option<Sample>,
-    ) -> Option<BevyUpdateTiming> {
-        let latest = latest?;
-        if previous_sequence.replace(latest.sequence) == Some(latest.sequence) {
-            return None;
-        }
-        Some(BevyUpdateTiming {
-            elapsed_ms: latest.duration_ms,
-            ran_fixed_simulation: latest.ran_fixed_simulation,
         })
     }
 }
@@ -1140,9 +1128,10 @@ fn max_average_in_window_ms(sample_list: &[BenchmarkInvocationSample], window_se
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchmarkFrameReport, BenchmarkPhaseFrameStatsBuilder, BevyUpdateTiming, FrameTiming,
-        build_aggregate_report, build_phase_report_list,
+        BenchmarkFrameReport, BenchmarkPhaseFrameStatsBuilder, FrameTiming, build_aggregate_report,
+        build_phase_report_list,
     };
+    use crate::performance::frame_measurements::{DeliveryTiming, FrameMeasurements, UpdateTiming};
     use crate::performance::layer::{
         BenchmarkInvocationSample, BenchmarkPhaseKey, BenchmarkSystemSamples,
     };
@@ -1168,11 +1157,18 @@ mod tests {
         let frames = (0..80).map(|index| {
             let ran_fixed_simulation = index % 8 == 7;
             FrameTiming {
+                process_frame: index,
                 wall_ms: if ran_fixed_simulation { 38.0 } else { 2.0 },
-                bevy_update: Some(BevyUpdateTiming {
-                    elapsed_ms: if ran_fixed_simulation { 35.0 } else { 0.1 },
-                    ran_fixed_simulation,
-                }),
+                measurements: FrameMeasurements {
+                    update: Some(UpdateTiming {
+                        milliseconds: if ran_fixed_simulation { 35.0 } else { 0.1 },
+                        fixed_steps: if ran_fixed_simulation { 2 } else { 0 },
+                    }),
+                    delivery: Some(DeliveryTiming {
+                        milliseconds: 2.0,
+                        queue_wait_usec: 1800,
+                    }),
+                },
             }
         });
         let report = BenchmarkFrameReport::from_frames(frames);
@@ -1183,14 +1179,20 @@ mod tests {
         assert_eq!(report.without_fixed_simulation.count, 70);
         assert_eq!(report.without_fixed_simulation.summary.p99_ms, 2.0);
         assert_eq!(report.fixed_simulation_update_cost.summary.p95_ms, 35.0);
+        let slowest = &report.slowest_frame_list[0];
+        assert_eq!(report.slowest_frame_list.len(), 10);
+        assert_eq!(slowest.process_frame, 7);
+        assert_eq!(slowest.measurements.update.unwrap().fixed_steps, 2);
+        assert_eq!(slowest.measurements.delivery.unwrap().queue_wait_usec, 1800);
     }
 
     #[test]
     fn missing_bevy_sample_still_counts_as_a_slow_frame() {
         let report = BenchmarkFrameReport::from_frames(
             [FrameTiming {
+                process_frame: 1,
                 wall_ms: 60.0,
-                bevy_update: None,
+                measurements: FrameMeasurements::default(),
             }]
             .into_iter(),
         );

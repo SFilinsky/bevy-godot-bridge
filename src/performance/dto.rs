@@ -3,7 +3,7 @@
 use super::allowed;
 use crate::app::BevyApp;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
-use godot::builtin::{Array, GString};
+use godot::builtin::{Array, GString, VarDictionary};
 use godot::classes::{INode, Node};
 use godot::obj::{Base, Gd, NewGd};
 use godot::prelude::*;
@@ -144,6 +144,19 @@ impl PerformanceMetrics {
             Ok(app) => app.bind().update_timings(after_sequence),
             Err(_) => BevyUpdateSnapshot::unavailable(),
         }
+    }
+
+    /// Timings observed on the requested Godot process frame. Missing keys mean unavailable.
+    #[func]
+    fn get_frame_measurements(&self, process_frame: u64) -> VarDictionary {
+        let host = self.base().clone().upcast::<Node>();
+        BevyApp::resolve(&host)
+            .map(|app| {
+                app.bind()
+                    .measurements_for_frame(process_frame)
+                    .to_dictionary()
+            })
+            .unwrap_or_default()
     }
 
     fn build_metrics_snapshot(&self) -> Array<Gd<SystemPerformanceEntryDto>> {

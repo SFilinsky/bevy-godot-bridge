@@ -12,11 +12,16 @@ use godot::{
 
 use crate::app::jobs::ActionQueue;
 use crate::import::plugins::IdentitySubsystemPlugin;
+use crate::performance::frame_measurements::FrameMeasurements;
 use crate::performance::init_performance_tracing;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
 observe! {
     use crate::performance::allowed;
-    use crate::performance::update_history::{Sample, UpdateHistory};
+    use crate::performance::update_history::UpdateHistory;
+    use bevy::app::FixedFirst;
+    use bevy::prelude::{ResMut, Resource};
+    use godot::classes::Engine;
+    use std::time::Instant;
     use crate::performance::{
         requested,
         startup::{Kind, app_span, attach_app, level_span},
@@ -35,6 +40,15 @@ use godot::prelude::Gd;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+
+observe! {
+    #[derive(Default, Resource)]
+    struct FixedStepCount(u32);
+
+    fn count_fixed_step(mut count: ResMut<FixedStepCount>) {
+        count.0 += 1;
+    }
+}
 
 const VIRTUAL_TIME_MAX_DELTA_MS: f64 = 50.0;
 const BEVY_FIXED_TIMESTEP_HZ: f64 = 8.0;
@@ -117,10 +131,20 @@ pub struct BevyApp {
 }
 
 impl BevyApp {
-    observe! {
-        pub(crate) fn latest_update_timing(&self) -> Option<Sample> {
-            self.update_history.latest()
+    pub(crate) fn measurements_for_frame(&self, _frame: u64) -> FrameMeasurements {
+        observe! {
+            let update = self.update_history.latest()
+                .filter(|sample| sample.frame == _frame)
+                .map(|sample| sample.timing);
+            let delivery = self.update_dispatcher.as_ref()
+                .and_then(|dispatcher| dispatcher.bind().delivery_in_frame(_frame));
+            return FrameMeasurements { update, delivery };
         }
+        #[cfg(not(any(
+            all(debug_assertions, feature = "dev-observability"),
+            feature = "profiled-release"
+        )))]
+        FrameMeasurements::default()
     }
 
     /// Raw update observations for independent readers; absent from production collection.
@@ -457,6 +481,11 @@ impl INode for BevyApp {
         // .add_plugins(GodotInputEventPlugin);
 
         Self::configure_manual_time(&mut app);
+        observe! {
+            if self.update_history.enabled() {
+                app.init_resource::<FixedStepCount>().add_systems(FixedFirst, count_fixed_step);
+            }
+        }
 
         #[cfg(feature = "assets")]
         app.add_plugins(crate::scene::assets::GodotAssetsPlugin);
@@ -510,10 +539,10 @@ impl INode for BevyApp {
             observe! { let _update = app_span(self.performance_scope_id, "Bevy update"); }
             // Measure the outer update once; nested systems must not inflate its total.
             observe! {
-                // Bevy advances this clock only when it runs a fixed step. One
-                // outer update can run several steps, so time the update once.
-                let fixed_before = self.update_history.enabled()
-                    .then(|| app.world().resource::<Time<Fixed>>().elapsed());
+                // Count every fixed step, including several steps in one outer update.
+                if self.update_history.enabled() {
+                    app.world_mut().resource_mut::<FixedStepCount>().0 = 0;
+                }
                 let update_started = self.update_history.begin();
             }
             if let Err(e) = catch_unwind(AssertUnwindSafe(|| app.update())) {
@@ -523,10 +552,12 @@ impl INode for BevyApp {
                 resume_unwind(e);
             }
             observe! {
-                let ran_fixed_simulation = fixed_before.is_some_and(|before| {
-                    app.world().resource::<Time<Fixed>>().elapsed() > before
-                });
-                self.update_history.finish(update_started, ran_fixed_simulation);
+                if let Some(started) = update_started {
+                    let ended = Instant::now();
+                    let fixed_steps = app.world().resource::<FixedStepCount>().0;
+                    let frame = Engine::singleton().get_process_frames();
+                    self.update_history.finish(started, ended, frame, fixed_steps);
+                }
             }
             app.world_mut().remove_resource::<GodotVisualFrame>();
         }

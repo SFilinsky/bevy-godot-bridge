@@ -25,6 +25,10 @@ pub struct BevyUpdateSnapshot {
     /// A 1 marks an update that ran at least one fixed simulation step.
     #[var]
     ran_fixed_simulation_list: PackedByteArray,
+    #[var]
+    process_frame_list: PackedInt64Array,
+    #[var]
+    fixed_steps_list: PackedInt64Array,
 }
 
 impl BevyUpdateSnapshot {
@@ -45,8 +49,10 @@ observe! {
                 for sample in history.samples_after(after_sequence.max(0) as u64) {
                     target.sequence_list.push(sample.sequence as i64);
                     target.end_seconds_list.push(sample.end_seconds);
-                    target.duration_ms_list.push(sample.duration_ms);
-                    target.ran_fixed_simulation_list.push(u8::from(sample.ran_fixed_simulation));
+                    target.duration_ms_list.push(sample.timing.milliseconds);
+                    target.ran_fixed_simulation_list.push(u8::from(sample.timing.fixed_steps > 0));
+                    target.process_frame_list.push(sample.frame as i64);
+                    target.fixed_steps_list.push(i64::from(sample.timing.fixed_steps));
                 }
             }
             result
