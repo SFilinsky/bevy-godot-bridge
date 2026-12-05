@@ -1,6 +1,9 @@
 //! Godot-facing benchmark capture coordinator.
 
+use super::work_counts::{WorkRow, WorkWindow};
 use super::{allowed, requested};
+use crate::app::BevyApp;
+use std::time::Instant;
 observe! {
     use super::layer::measure_for_scope;
     use super::measurement_gate::collecting;
@@ -12,14 +15,15 @@ observe! {
 }
 use super::benchmark_output_handlers::{BenchmarkOutputHandler, YamlBenchmarkOutputHandler};
 use super::dto::{PerformanceMetrics, SystemPerformanceEntryDto};
+use super::frame_measurements::FrameMeasurements;
 use super::layer::{
     AppScopeId, BenchmarkInvocationSample, BenchmarkPhaseKey, BenchmarkSystemSamples,
     GLOBAL_APP_SCOPE_ID, begin_benchmark_capture_for_scope, benchmark_capture_phase_key_for_scope,
-    drain_benchmark_capture_for_scope, set_benchmark_capture_phase_for_scope,
-    set_benchmark_capture_time_scale_for_scope,
+    drain_benchmark_capture_for_scope, set_benchmark_capture_gameplay_phase_for_scope,
+    set_benchmark_capture_phase_for_scope, set_benchmark_capture_time_scale_for_scope,
 };
 use godot::builtin::{Array, GString};
-use godot::classes::{Engine, INode, Node, ProjectSettings};
+use godot::classes::{DisplayServer, Engine, INode, Node, ProjectSettings};
 use godot::global::{Error, godot_error, godot_print};
 use godot::obj::{Base, Gd};
 use godot::prelude::*;
@@ -131,16 +135,88 @@ impl BenchmarkSystemReportStats {
     }
 }
 
+/// One complete Godot loop, with an update from this app if one was observed.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameTiming {
+    pub(crate) process_frame: u64,
+    pub(crate) wall_ms: f64,
+    pub(crate) measurements: FrameMeasurements,
+}
+
 struct BenchmarkPhaseFrameSample {
     phase_key: BenchmarkPhaseKey,
-    duration_seconds: f64,
-    duration_ms: f64,
+    timing: FrameTiming,
 }
 
 #[derive(Default)]
 struct BenchmarkPhaseFrameStatsBuilder {
-    duration_seconds: f64,
-    frame_time_ms_list: Vec<f64>,
+    frame_sample_list: Vec<FrameTiming>,
+}
+
+pub(crate) struct FramePacing {
+    pub(crate) count: usize,
+    pub(crate) summary: MetricSummary,
+    pub(crate) over_budget: FramesOverBudget,
+}
+
+impl FramePacing {
+    fn from_intervals(interval_ms_list: &[f64]) -> Self {
+        Self {
+            count: interval_ms_list.len(),
+            summary: MetricSummary::from_sample_list(interval_ms_list),
+            over_budget: FramesOverBudget::from_frame_time_list(interval_ms_list),
+        }
+    }
+}
+
+pub(crate) struct BenchmarkFrameReport {
+    pub(crate) all: FramePacing,
+    pub(crate) with_fixed_simulation: FramePacing,
+    pub(crate) without_fixed_simulation: FramePacing,
+    pub(crate) fixed_simulation_update_cost: FramePacing,
+    pub(crate) without_observed_update: usize,
+    pub(crate) slowest_frame_list: Vec<FrameTiming>,
+}
+
+impl BenchmarkFrameReport {
+    fn from_frames(frame_list: impl Iterator<Item = FrameTiming>) -> Self {
+        let mut interval_ms_list = Vec::new();
+        let mut fixed_interval_ms_list = Vec::new();
+        let mut other_interval_ms_list = Vec::new();
+        let mut fixed_update_ms_list = Vec::new();
+        let mut without_observed_update = 0;
+        let mut slowest_frame_list: Vec<FrameTiming> = Vec::new();
+        for frame in frame_list {
+            interval_ms_list.push(frame.wall_ms);
+            match frame.measurements.update {
+                Some(update) if update.fixed_steps > 0 => {
+                    fixed_interval_ms_list.push(frame.wall_ms);
+                    fixed_update_ms_list.push(update.milliseconds);
+                }
+                Some(_) => other_interval_ms_list.push(frame.wall_ms),
+                None => without_observed_update += 1,
+            }
+            // Keep a small set of real examples alongside the distribution.
+            const SLOWEST_FRAME_COUNT: usize = 10;
+            if slowest_frame_list.len() < SLOWEST_FRAME_COUNT
+                || slowest_frame_list
+                    .last()
+                    .is_some_and(|last| frame.wall_ms > last.wall_ms)
+            {
+                slowest_frame_list.push(frame);
+                slowest_frame_list.sort_by(|left, right| right.wall_ms.total_cmp(&left.wall_ms));
+                slowest_frame_list.truncate(SLOWEST_FRAME_COUNT);
+            }
+        }
+        Self {
+            all: FramePacing::from_intervals(&interval_ms_list),
+            with_fixed_simulation: FramePacing::from_intervals(&fixed_interval_ms_list),
+            without_fixed_simulation: FramePacing::from_intervals(&other_interval_ms_list),
+            fixed_simulation_update_cost: FramePacing::from_intervals(&fixed_update_ms_list),
+            without_observed_update,
+            slowest_frame_list,
+        }
+    }
 }
 
 pub(crate) struct BenchmarkReport {
@@ -158,9 +234,9 @@ pub(crate) struct BenchmarkReport {
     pub(crate) duration_seconds: f64,
     pub(crate) configured_duration_seconds: f64,
     pub(crate) time_scale: f64,
-    pub(crate) frames_total: usize,
-    pub(crate) frame_summary: MetricSummary,
-    pub(crate) frames_over_budget: FramesOverBudget,
+    pub(crate) display: &'static str,
+    pub(crate) frames: BenchmarkFrameReport,
+    pub(crate) work_rows: Option<Vec<WorkRow>>,
     pub(crate) cpu_time_total_ms: f64,
     pub(crate) metrics_refresh_count: u64,
     pub(crate) refresh_interval_seconds: f64,
@@ -168,10 +244,7 @@ pub(crate) struct BenchmarkReport {
 }
 
 pub(crate) struct BenchmarkAggregateReport {
-    pub(crate) duration_seconds: f64,
-    pub(crate) frames_total: usize,
-    pub(crate) frame_summary: MetricSummary,
-    pub(crate) frames_over_budget: FramesOverBudget,
+    pub(crate) frames: BenchmarkFrameReport,
     pub(crate) cpu_time_total_ms: f64,
     pub(crate) system_stat_list: Vec<BenchmarkSystemReportStats>,
 }
@@ -230,7 +303,9 @@ pub struct BenchmarkSceneDirector {
     memory_window: Option<Window>,
     metrics: Option<Gd<PerformanceMetrics>>,
     elapsed_seconds: f64,
-    frame_time_ms_list: Vec<f64>,
+    bevy_app: Option<Gd<BevyApp>>,
+    work_window: Option<WorkWindow>,
+    previous_frame_start: Option<(Instant, BenchmarkPhaseKey, u64)>,
     phase_frame_sample_list: Vec<BenchmarkPhaseFrameSample>,
     metrics_refresh_count: u64,
     is_running: bool,
@@ -275,7 +350,9 @@ impl INode for BenchmarkSceneDirector {
             memory_window: None,
             metrics: None,
             elapsed_seconds: 0.0,
-            frame_time_ms_list: Vec::new(),
+            bevy_app: None,
+            work_window: None,
+            previous_frame_start: None,
             phase_frame_sample_list: Vec::new(),
             metrics_refresh_count: 0,
             is_running: false,
@@ -295,6 +372,10 @@ impl INode for BenchmarkSceneDirector {
             return;
         }
         self.apply_environment_overrides();
+        if let Some(mut tree) = self.base().get_tree() {
+            let callback = self.base().callable("_record_frame_interval");
+            tree.connect("process_frame", &callback);
+        }
         self.start_capture();
         if self.start_on_ready {
             self.start();
@@ -308,21 +389,11 @@ impl INode for BenchmarkSceneDirector {
 
         observe! {
             // Synthetic profiles can start directly, without any player-ready signal.
-            if !self.require_measurement_request && self.frame_time_ms_list.is_empty() {
+            if !self.require_measurement_request && self.elapsed_seconds == 0.0 {
                 self.mark_memory_ready("first benchmark frame");
             }
         }
         self.elapsed_seconds += delta_seconds;
-        let real_delta_seconds = self.real_delta_seconds(delta_seconds);
-        let frame_time_ms = real_delta_seconds * 1_000.0;
-        let phase_key = self.current_phase_key();
-        self.frame_time_ms_list.push(frame_time_ms);
-        self.phase_frame_sample_list
-            .push(BenchmarkPhaseFrameSample {
-                phase_key,
-                duration_seconds: real_delta_seconds,
-                duration_ms: frame_time_ms,
-            });
         // Session capture has no deadline; timed benchmarks retain their configured limit.
         if self.duration_seconds > 0.0 && self.elapsed_seconds >= self.duration_seconds {
             self.finish();
@@ -334,6 +405,13 @@ impl INode for BenchmarkSceneDirector {
             self.finish();
         }
         self.is_capture_running = false;
+        self.bevy_app = None;
+        if let Some(mut tree) = self.base().get_tree() {
+            let callback = self.base().callable("_record_frame_interval");
+            if tree.is_connected("process_frame", &callback) {
+                tree.disconnect("process_frame", &callback);
+            }
+        }
         observe! { self.memory_window = None; }
     }
 }
@@ -362,7 +440,13 @@ impl BenchmarkSceneDirector {
         }
 
         self.elapsed_seconds = 0.0;
-        self.frame_time_ms_list.clear();
+        self.bevy_app = BevyApp::resolve(&self.base().clone()).ok();
+        self.work_window = self
+            .bevy_app
+            .as_ref()
+            .and_then(|app| app.bind().work_counts())
+            .map(|counts| counts.window());
+        self.previous_frame_start = None;
         self.phase_frame_sample_list.clear();
         self.metrics_refresh_count = 0;
         self.is_running = true;
@@ -446,6 +530,38 @@ impl BenchmarkSceneDirector {
     #[func]
     pub fn resolve_or_null(host: Gd<Node>) -> Option<Gd<BenchmarkSceneDirector>> {
         Self::resolve(&host)
+    }
+
+    /// Close the previous loop before Godot calls this loop's nodes.
+    #[func]
+    fn _record_frame_interval(&mut self) {
+        if !self.is_running || self.is_finished {
+            return;
+        }
+        let now = Instant::now();
+        let phase_key = self.current_phase_key();
+        let process_frame = Engine::singleton().get_process_frames();
+        let previous = self
+            .previous_frame_start
+            .replace((now, phase_key, process_frame));
+
+        if let Some((started, phase_key, process_frame)) = previous {
+            // Measurements belong to the interval that just ended, even if an app skipped a frame.
+            let measurements = self
+                .bevy_app
+                .as_ref()
+                .map(|app| app.bind().measurements_for_frame(process_frame))
+                .unwrap_or_default();
+            self.phase_frame_sample_list
+                .push(BenchmarkPhaseFrameSample {
+                    phase_key,
+                    timing: FrameTiming {
+                        process_frame,
+                        wall_ms: now.duration_since(started).as_secs_f64() * 1_000.0,
+                        measurements,
+                    },
+                });
+        }
     }
 
     #[func]
@@ -583,8 +699,11 @@ impl BenchmarkSceneDirector {
         observe! { let memory = self.memory_window.take().map(Window::finish); }
         let captured_system_sample_list =
             drain_benchmark_capture_for_scope(self.performance_scope_id);
-        let frame_summary = MetricSummary::from_sample_list(&self.frame_time_ms_list);
-        let frames_over_budget = FramesOverBudget::from_frame_time_list(&self.frame_time_ms_list);
+        let frames = BenchmarkFrameReport::from_frames(
+            self.phase_frame_sample_list
+                .iter()
+                .map(|sample| sample.timing),
+        );
         let cpu_time_total_ms = captured_system_sample_list
             .iter()
             .filter(|samples| samples.is_system && !samples.is_detail)
@@ -608,10 +727,14 @@ impl BenchmarkSceneDirector {
             scene_id: self.scene_id.to_string(),
             duration_seconds: self.elapsed_seconds,
             configured_duration_seconds: self.duration_seconds,
-            time_scale: self.time_scale,
-            frames_total: self.frame_time_ms_list.len(),
-            frame_summary,
-            frames_over_budget,
+            time_scale: sanitized_time_scale(self.time_scale),
+            display: if DisplayServer::singleton().get_name() == GString::from("headless") {
+                "headless"
+            } else {
+                "rendered"
+            },
+            frames,
+            work_rows: self.work_window.take().map(|window| window.rows()),
             cpu_time_total_ms,
             metrics_refresh_count: self.metrics_refresh_count,
             refresh_interval_seconds: self.refresh_interval_sec,
@@ -637,15 +760,6 @@ impl BenchmarkSceneDirector {
         };
 
         Engine::singleton().set_time_scale(previous_time_scale);
-    }
-
-    fn real_delta_seconds(&self, scaled_delta_seconds: f64) -> f64 {
-        let time_scale = sanitized_time_scale(self.time_scale);
-        if time_scale <= 0.0 {
-            return 0.0;
-        }
-
-        scaled_delta_seconds / time_scale
     }
 
     #[cfg(any(
@@ -688,8 +802,17 @@ impl BenchmarkSceneDirector {
     }
 
     fn restart_capture(&mut self) {
+        // Starting after a warmup clears its samples. The match can already
+        // be running, so carry that state into the new recording.
+        let gameplay_phase = self.current_phase_key().gameplay_phase_name;
         self.is_capture_running = false;
         self.start_capture();
+        if let Some(gameplay_phase) = gameplay_phase {
+            set_benchmark_capture_gameplay_phase_for_scope(
+                self.performance_scope_id,
+                gameplay_phase,
+            );
+        }
     }
 
     fn current_phase_key(&self) -> BenchmarkPhaseKey {
@@ -805,10 +928,7 @@ fn record_frame_sample(
     frame_stats: &mut BenchmarkPhaseFrameStatsBuilder,
     frame_sample: &BenchmarkPhaseFrameSample,
 ) {
-    frame_stats.duration_seconds += frame_sample.duration_seconds;
-    frame_stats
-        .frame_time_ms_list
-        .push(frame_sample.duration_ms);
+    frame_stats.frame_sample_list.push(frame_sample.timing);
 }
 
 fn build_gameplay_state_report_list(
@@ -877,9 +997,7 @@ fn build_aggregate_report(
     sample_index_list: &[usize],
     frame_stats: BenchmarkPhaseFrameStatsBuilder,
 ) -> BenchmarkAggregateReport {
-    let frame_summary = MetricSummary::from_sample_list(&frame_stats.frame_time_ms_list);
-    let frames_over_budget =
-        FramesOverBudget::from_frame_time_list(&frame_stats.frame_time_ms_list);
+    let frames = BenchmarkFrameReport::from_frames(frame_stats.frame_sample_list.into_iter());
     let cpu_time_total_ms = sample_index_list
         .iter()
         .filter(|sample_index| {
@@ -901,10 +1019,7 @@ fn build_aggregate_report(
     sort_system_stat_list(&mut system_stat_list);
 
     BenchmarkAggregateReport {
-        duration_seconds: frame_stats.duration_seconds,
-        frames_total: frame_stats.frame_time_ms_list.len(),
-        frame_summary,
-        frames_over_budget,
+        frames,
         cpu_time_total_ms,
         system_stat_list,
     }
@@ -1022,7 +1137,11 @@ fn max_average_in_window_ms(sample_list: &[BenchmarkInvocationSample], window_se
 
 #[cfg(test)]
 mod tests {
-    use super::{BenchmarkPhaseFrameStatsBuilder, build_aggregate_report, build_phase_report_list};
+    use super::{
+        BenchmarkFrameReport, BenchmarkPhaseFrameStatsBuilder, FrameTiming, build_aggregate_report,
+        build_phase_report_list,
+    };
+    use crate::performance::frame_measurements::{DeliveryTiming, FrameMeasurements, UpdateTiming};
     use crate::performance::layer::{
         BenchmarkInvocationSample, BenchmarkPhaseKey, BenchmarkSystemSamples,
     };
@@ -1041,6 +1160,56 @@ mod tests {
                 duration_seconds: milliseconds / 1_000.0,
             }],
         }
+    }
+
+    #[test]
+    fn recurring_simulation_stalls_are_visible_in_frame_and_update_costs() {
+        let frames = (0..80).map(|index| {
+            let ran_fixed_simulation = index % 8 == 7;
+            FrameTiming {
+                process_frame: index,
+                wall_ms: if ran_fixed_simulation { 38.0 } else { 2.0 },
+                measurements: FrameMeasurements {
+                    update: Some(UpdateTiming {
+                        milliseconds: if ran_fixed_simulation { 35.0 } else { 0.1 },
+                        fixed_steps: if ran_fixed_simulation { 2 } else { 0 },
+                    }),
+                    delivery: Some(DeliveryTiming {
+                        milliseconds: 2.0,
+                        queue_wait_usec: 1800,
+                    }),
+                },
+            }
+        });
+        let report = BenchmarkFrameReport::from_frames(frames);
+        assert_eq!(report.all.over_budget.over_16_67_ms, 10);
+        assert_eq!(report.all.over_budget.over_33_33_ms, 10);
+        assert_eq!(report.all.summary.p95_ms, 38.0);
+        assert_eq!(report.with_fixed_simulation.count, 10);
+        assert_eq!(report.without_fixed_simulation.count, 70);
+        assert_eq!(report.without_fixed_simulation.summary.p99_ms, 2.0);
+        assert_eq!(report.fixed_simulation_update_cost.summary.p95_ms, 35.0);
+        let slowest = &report.slowest_frame_list[0];
+        assert_eq!(report.slowest_frame_list.len(), 10);
+        assert_eq!(slowest.process_frame, 7);
+        assert_eq!(slowest.measurements.update.unwrap().fixed_steps, 2);
+        assert_eq!(slowest.measurements.delivery.unwrap().queue_wait_usec, 1800);
+    }
+
+    #[test]
+    fn missing_bevy_sample_still_counts_as_a_slow_frame() {
+        let report = BenchmarkFrameReport::from_frames(
+            [FrameTiming {
+                process_frame: 1,
+                wall_ms: 60.0,
+                measurements: FrameMeasurements::default(),
+            }]
+            .into_iter(),
+        );
+        assert_eq!(report.all.over_budget.over_50_ms, 1);
+        assert_eq!(report.without_observed_update, 1);
+        assert_eq!(report.without_fixed_simulation.count, 0);
+        assert_eq!(report.fixed_simulation_update_cost.count, 0);
     }
 
     #[test]

@@ -12,10 +12,16 @@ use godot::{
 
 use crate::app::jobs::ActionQueue;
 use crate::import::plugins::IdentitySubsystemPlugin;
-use crate::performance::init_performance_tracing;
+use crate::performance::frame_measurements::FrameMeasurements;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
+use crate::performance::{WorkCounts, init_performance_tracing};
 observe! {
-    use crate::performance::{allowed, update_history::UpdateHistory};
+    use crate::performance::allowed;
+    use crate::performance::update_history::UpdateHistory;
+    use bevy::app::FixedFirst;
+    use bevy::prelude::{ResMut, Resource};
+    use godot::classes::Engine;
+    use std::time::Instant;
     use crate::performance::{
         requested,
         startup::{Kind, app_span, attach_app, level_span},
@@ -34,6 +40,15 @@ use godot::prelude::Gd;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+
+observe! {
+    #[derive(Default, Resource)]
+    struct FixedStepCount(u32);
+
+    fn count_fixed_step(mut count: ResMut<FixedStepCount>) {
+        count.0 += 1;
+    }
+}
 
 const VIRTUAL_TIME_MAX_DELTA_MS: f64 = 50.0;
 const BEVY_FIXED_TIMESTEP_HZ: f64 = 8.0;
@@ -116,6 +131,30 @@ pub struct BevyApp {
 }
 
 impl BevyApp {
+    pub(crate) fn work_counts(&self) -> Option<WorkCounts> {
+        self.app
+            .as_ref()?
+            .world()
+            .get_resource::<WorkCounts>()
+            .cloned()
+    }
+
+    pub(crate) fn measurements_for_frame(&self, _frame: u64) -> FrameMeasurements {
+        observe! {
+            let update = self.update_history.latest()
+                .filter(|sample| sample.frame == _frame)
+                .map(|sample| sample.timing);
+            let delivery = self.update_dispatcher.as_ref()
+                .and_then(|dispatcher| dispatcher.bind().delivery_in_frame(_frame));
+            return FrameMeasurements { update, delivery };
+        }
+        #[cfg(not(any(
+            all(debug_assertions, feature = "dev-observability"),
+            feature = "profiled-release"
+        )))]
+        FrameMeasurements::default()
+    }
+
     /// Raw update observations for independent readers; absent from production collection.
     pub(crate) fn update_timings(&self, after_sequence: i64) -> Gd<BevyUpdateSnapshot> {
         observe! { return BevyUpdateSnapshot::read(&self.update_history, after_sequence); }
@@ -444,12 +483,23 @@ impl INode for BevyApp {
             );
             return;
         };
+        // Features can register names when their plugins are built.
+        observe! {
+            if self.update_history.enabled() {
+                app.init_resource::<WorkCounts>();
+            }
+        }
         app_builder(&mut app);
 
         // .add_plugins(GodotSignalsPlugin)
         // .add_plugins(GodotInputEventPlugin);
 
         Self::configure_manual_time(&mut app);
+        observe! {
+            if self.update_history.enabled() {
+                app.init_resource::<FixedStepCount>().add_systems(FixedFirst, count_fixed_step);
+            }
+        }
 
         #[cfg(feature = "assets")]
         app.add_plugins(crate::scene::assets::GodotAssetsPlugin);
@@ -502,14 +552,27 @@ impl INode for BevyApp {
             let _scope_guard = enter_app_scope(self.performance_scope_id);
             observe! { let _update = app_span(self.performance_scope_id, "Bevy update"); }
             // Measure the outer update once; nested systems must not inflate its total.
-            observe! { let update_started = self.update_history.begin(); }
+            observe! {
+                // Count every fixed step, including several steps in one outer update.
+                if self.update_history.enabled() {
+                    app.world_mut().resource_mut::<FixedStepCount>().0 = 0;
+                }
+                let update_started = self.update_history.begin();
+            }
             if let Err(e) = catch_unwind(AssertUnwindSafe(|| app.update())) {
                 self.app = None;
 
                 eprintln!("bevy app update panicked");
                 resume_unwind(e);
             }
-            observe! { self.update_history.finish(update_started); }
+            observe! {
+                if let Some(started) = update_started {
+                    let ended = Instant::now();
+                    let fixed_steps = app.world().resource::<FixedStepCount>().0;
+                    let frame = Engine::singleton().get_process_frames();
+                    self.update_history.finish(started, ended, frame, fixed_steps);
+                }
+            }
             app.world_mut().remove_resource::<GodotVisualFrame>();
         }
     }

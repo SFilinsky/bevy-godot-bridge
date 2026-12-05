@@ -1,4 +1,5 @@
 //! Bounded raw observations of complete Bevy updates, kept independently per app.
+use super::frame_measurements::UpdateTiming;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -9,7 +10,8 @@ const RETENTION_SECONDS: f64 = 30.0;
 pub(crate) struct Sample {
     pub sequence: u64,
     pub end_seconds: f64,
-    pub duration_ms: f64,
+    pub frame: u64,
+    pub timing: UpdateTiming,
 }
 
 pub(crate) struct UpdateHistory {
@@ -35,14 +37,15 @@ impl UpdateHistory {
         self.enabled.then(Instant::now)
     }
 
-    pub fn finish(&mut self, started: Option<Instant>) {
-        if let Some(started) = started {
-            let ended = Instant::now();
-            self.record(
-                ended.duration_since(self.origin).as_secs_f64(),
-                ended.duration_since(started).as_secs_f64() * 1000.0,
-            );
-        }
+    pub fn finish(&mut self, started: Instant, ended: Instant, frame: u64, fixed_steps: u32) {
+        self.record(
+            ended.duration_since(self.origin).as_secs_f64(),
+            frame,
+            UpdateTiming {
+                milliseconds: ended.duration_since(started).as_secs_f64() * 1000.0,
+                fixed_steps,
+            },
+        );
     }
 
     pub fn enabled(&self) -> bool {
@@ -56,6 +59,10 @@ impl UpdateHistory {
         self.retained_since_seconds
     }
 
+    pub fn latest(&self) -> Option<Sample> {
+        self.sample_list.back().copied()
+    }
+
     pub fn samples_after(&self, sequence: u64) -> impl Iterator<Item = Sample> + '_ {
         self.sample_list
             .iter()
@@ -63,7 +70,7 @@ impl UpdateHistory {
             .copied()
     }
 
-    fn record(&mut self, end_seconds: f64, duration_ms: f64) {
+    fn record(&mut self, end_seconds: f64, frame: u64, timing: UpdateTiming) {
         // Drop expired entries before allocating, and cap pathological uncapped runs.
         while self
             .sample_list
@@ -79,7 +86,8 @@ impl UpdateHistory {
         self.sample_list.push_back(Sample {
             sequence: self.sequence,
             end_seconds,
-            duration_ms,
+            frame,
+            timing,
         });
     }
 }
@@ -87,24 +95,35 @@ impl UpdateHistory {
 #[cfg(test)]
 mod tests {
     use super::{CAPACITY, UpdateHistory};
+    use crate::performance::frame_measurements::UpdateTiming;
+
+    fn timing(milliseconds: f64, fixed_steps: u32) -> UpdateTiming {
+        UpdateTiming {
+            milliseconds,
+            fixed_steps,
+        }
+    }
 
     #[test]
     fn retains_boundary_and_sequences_without_adding_nested_work() {
         let mut history = UpdateHistory::new(true);
-        history.record(1.0, 5.0);
-        history.record(30.0, 2.0);
-        history.record(31.0, 3.0);
+        history.record(1.0, 1, timing(5.0, 1));
+        history.record(30.0, 800, timing(2.0, 0));
+        history.record(31.0, 850, timing(3.0, 2));
         let samples: Vec<_> = history.samples_after(1).collect();
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].sequence, 2);
-        assert_eq!(samples[1].duration_ms, 3.0);
+        assert_eq!(samples[0].timing.fixed_steps, 0);
+        assert_eq!(samples[1].frame, 850);
+        assert_eq!(samples[1].timing.milliseconds, 3.0);
+        assert_eq!(history.latest().unwrap().timing.fixed_steps, 2);
     }
 
     #[test]
     fn bounds_memory_and_exposes_sequence_gap() {
         let mut history = UpdateHistory::new(true);
         for _ in 0..CAPACITY + 4 {
-            history.record(1.0, 0.1);
+            history.record(1.0, 1, timing(0.1, 0));
         }
         assert_eq!(history.samples_after(0).count(), CAPACITY);
         assert_eq!(history.samples_after(0).next().unwrap().sequence, 5);
@@ -112,8 +131,8 @@ mod tests {
 
     #[test]
     fn disabled_source_does_not_measure() {
-        let mut history = UpdateHistory::new(false);
-        history.finish(history.begin());
+        let history = UpdateHistory::new(false);
+        assert!(history.begin().is_none());
         assert_eq!(history.samples_after(0).count(), 0);
     }
 }

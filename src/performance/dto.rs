@@ -1,12 +1,14 @@
 //! Godot objects for reading Bevy system timings.
 
 use super::allowed;
+use super::work_counts::{PerformanceWorkCounter, PerformanceWorkWindow, WorkCounts};
 use crate::app::BevyApp;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
-use godot::builtin::{Array, GString};
+use godot::builtin::{Array, GString, VarDictionary};
 use godot::classes::{INode, Node};
 use godot::obj::{Base, Gd, NewGd};
 use godot::prelude::*;
+use std::collections::BTreeMap;
 
 use crate::performance::layer::{
     AppScopeId, GLOBAL_APP_SCOPE_ID, SystemMetricsEntry, get_sorted_metrics,
@@ -79,6 +81,8 @@ pub struct PerformanceMetrics {
     refresh_interval_sec: f64,
 
     time_accum: f64,
+    work_counts: Option<WorkCounts>,
+    godot_counter_map: BTreeMap<(String, String), Gd<PerformanceWorkCounter>>,
 
     #[base]
     base: Base<Node>,
@@ -100,8 +104,24 @@ impl INode for PerformanceMetrics {
         Self {
             refresh_interval_sec: 0.25,
             time_accum: 0.0,
+            work_counts: None,
+            godot_counter_map: BTreeMap::new(),
             base,
         }
+    }
+
+    fn enter_tree(&mut self) {
+        if allowed() {
+            let host = self.base().clone().upcast::<Node>();
+            self.work_counts = BevyApp::resolve(&host)
+                .ok()
+                .and_then(|app| app.bind().work_counts());
+        }
+    }
+
+    fn exit_tree(&mut self) {
+        self.work_counts = None;
+        self.godot_counter_map.clear();
     }
 
     fn ready(&mut self) {
@@ -144,6 +164,45 @@ impl PerformanceMetrics {
             Ok(app) => app.bind().update_timings(after_sequence),
             Err(_) => BevyUpdateSnapshot::unavailable(),
         }
+    }
+
+    /// Timings observed on the requested Godot process frame. Missing keys mean unavailable.
+    #[func]
+    fn get_frame_measurements(&self, process_frame: u64) -> VarDictionary {
+        let host = self.base().clone().upcast::<Node>();
+        BevyApp::resolve(&host)
+            .map(|app| {
+                app.bind()
+                    .measurements_for_frame(process_frame)
+                    .to_dictionary()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Register or reuse a named Godot counter for this app. Keep the handle and add in batches.
+    #[func]
+    fn work_counter(
+        &mut self,
+        feature: GString,
+        operation: GString,
+    ) -> Option<Gd<PerformanceWorkCounter>> {
+        let counts = self.work_counts.as_ref()?;
+        let key = (feature.to_string(), operation.to_string());
+        let counter =
+            self.godot_counter_map
+                .entry(key)
+                .or_insert_with_key(|(feature, operation)| {
+                    PerformanceWorkCounter::new(counts.godot_counter(feature, operation))
+                });
+        Some(counter.clone())
+    }
+
+    /// Take a baseline for one report. A disabled recorder has no baseline.
+    #[func]
+    fn start_work_count_window(&self) -> Option<Gd<PerformanceWorkWindow>> {
+        self.work_counts
+            .as_ref()
+            .map(|counts| PerformanceWorkWindow::new(counts.window()))
     }
 
     fn build_metrics_snapshot(&self) -> Array<Gd<SystemPerformanceEntryDto>> {
