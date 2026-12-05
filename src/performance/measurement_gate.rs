@@ -1,8 +1,10 @@
 //! Checks which builds may measure and whether this play session requested startup timing.
 //! Worker threads read the cached permission without calling Godot.
-use godot::classes::{Engine, Os, ProjectSettings};
+use godot::classes::{DisplayServer, Engine, Os, ProjectSettings};
+use godot::builtin::GString;
 use godot::obj::Singleton;
 use std::env;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const CAPABLE: bool = cfg!(any(
@@ -10,6 +12,7 @@ const CAPABLE: bool = cfg!(any(
     feature = "profiled-release"
 ));
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static HEADLESS_OPT_OUT: OnceLock<bool> = OnceLock::new();
 
 pub(super) fn collecting() -> bool {
     CAPABLE && ENABLED.load(Ordering::Relaxed)
@@ -26,9 +29,18 @@ pub(crate) fn allowed() -> bool {
     if !CAPABLE {
         return false;
     }
-    let os = Os::singleton();
-    os.has_feature("debug")
-        || (cfg!(feature = "profiled-release") && os.has_feature("profiled_release"))
+    let mut os = Os::singleton();
+    let debug_host = os.has_feature("debug");
+    let profiled_host = cfg!(feature = "profiled-release") && os.has_feature("profiled_release");
+    (debug_host || profiled_host)
+        && !*HEADLESS_OPT_OUT.get_or_init(|| {
+            DisplayServer::singleton().get_name() == GString::from("headless")
+                && os
+                    .get_cmdline_user_args()
+                    .as_slice()
+                    .iter()
+                    .any(|arg| arg.to_string() == "--no-playtest-metrics")
+        })
 }
 
 /// Checks whether this play session asked to record startup from level entry.
