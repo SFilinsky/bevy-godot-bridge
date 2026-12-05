@@ -1,5 +1,6 @@
 //! Godot-facing benchmark capture coordinator.
 
+use super::work_counts::{WorkRow, WorkWindow};
 use super::{allowed, requested};
 use crate::app::BevyApp;
 use std::time::Instant;
@@ -235,6 +236,7 @@ pub(crate) struct BenchmarkReport {
     pub(crate) time_scale: f64,
     pub(crate) display: &'static str,
     pub(crate) frames: BenchmarkFrameReport,
+    pub(crate) work_rows: Option<Vec<WorkRow>>,
     pub(crate) cpu_time_total_ms: f64,
     pub(crate) metrics_refresh_count: u64,
     pub(crate) refresh_interval_seconds: f64,
@@ -302,6 +304,7 @@ pub struct BenchmarkSceneDirector {
     metrics: Option<Gd<PerformanceMetrics>>,
     elapsed_seconds: f64,
     bevy_app: Option<Gd<BevyApp>>,
+    work_window: Option<WorkWindow>,
     previous_frame_start: Option<(Instant, BenchmarkPhaseKey, u64)>,
     phase_frame_sample_list: Vec<BenchmarkPhaseFrameSample>,
     metrics_refresh_count: u64,
@@ -348,6 +351,7 @@ impl INode for BenchmarkSceneDirector {
             metrics: None,
             elapsed_seconds: 0.0,
             bevy_app: None,
+            work_window: None,
             previous_frame_start: None,
             phase_frame_sample_list: Vec::new(),
             metrics_refresh_count: 0,
@@ -437,6 +441,11 @@ impl BenchmarkSceneDirector {
 
         self.elapsed_seconds = 0.0;
         self.bevy_app = BevyApp::resolve(&self.base().clone()).ok();
+        self.work_window = self
+            .bevy_app
+            .as_ref()
+            .and_then(|app| app.bind().work_counts())
+            .map(|counts| counts.window());
         self.previous_frame_start = None;
         self.phase_frame_sample_list.clear();
         self.metrics_refresh_count = 0;
@@ -725,6 +734,7 @@ impl BenchmarkSceneDirector {
                 "rendered"
             },
             frames,
+            work_rows: self.work_window.take().map(|window| window.rows()),
             cpu_time_total_ms,
             metrics_refresh_count: self.metrics_refresh_count,
             refresh_interval_seconds: self.refresh_interval_sec,

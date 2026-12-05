@@ -10,7 +10,6 @@
 //! Rust through `ExportState::change_source`.
 
 use crate::export::publication::{ExportPublication, PublicationQueue};
-use crate::performance::frame_measurements::DeliveryTiming;
 use crate::updates::occurrences::OccurrenceStream;
 use crate::updates::subscriptions::{
     ExportValue, ExportValueBatch, PendingValues, ValueBatchRegistry,
@@ -33,6 +32,7 @@ observe! {
     use std::time::Instant;
     use godot::classes::{Engine, Time};
     use crate::performance::allowed;
+    use crate::performance::frame_measurements::DeliveryTiming;
     use crate::performance::layer::{
         record_detail_duration_for_current_scope, record_system_duration_for_current_scope,
     };
@@ -172,20 +172,14 @@ impl UpdateDispatcher {
         observe! { self.last_frame_delivery = None; }
     }
 
-    pub(crate) fn delivery_in_frame(&self, _frame: u64) -> Option<DeliveryTiming> {
-        observe! {
-            return self.last_frame_delivery
-                .filter(|(frame, _)| *frame == _frame)
-                .map(|(_, timing)| timing);
-        }
-        #[cfg(not(any(
-            all(debug_assertions, feature = "dev-observability"),
-            feature = "profiled-release"
-        )))]
-        None
-    }
-
     observe! {
+        pub(crate) fn delivery_in_frame(&self, frame: u64) -> Option<DeliveryTiming> {
+            self.last_frame_delivery
+                .filter(|(observed_frame, _)| *observed_frame == frame)
+                .map(|(_, timing)| timing)
+        }
+
+
         fn finish_frame_delivery(&mut self, milliseconds: f64, queue_wait_usec: u64) {
             if self.monitor_name.is_some() {
                 let frame = Engine::singleton().get_process_frames();
@@ -340,10 +334,10 @@ impl UpdateDispatcher {
                 }
             }
         }
-        if this.is_instance_valid() {
-            let mut owner = this.bind_mut();
-            observe! {
+        observe! {
+            if this.is_instance_valid() {
                 let duration = started.elapsed();
+                let mut owner = this.bind_mut();
                 let milliseconds = duration.as_secs_f64() * 1000.0;
                 owner.last_delivery_ms = milliseconds;
                 owner.finish_frame_delivery(milliseconds, queue_wait);

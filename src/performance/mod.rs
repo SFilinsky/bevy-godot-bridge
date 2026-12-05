@@ -33,5 +33,7 @@ mod benchmark_output_handlers;
 pub mod dto;
 pub mod layer;
 mod ui;
+mod work_counts;
 
 pub use layer::init_performance_tracing;
+pub use work_counts::{WorkCounter, WorkCounts};

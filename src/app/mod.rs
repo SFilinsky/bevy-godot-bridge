@@ -13,8 +13,8 @@ use godot::{
 use crate::app::jobs::ActionQueue;
 use crate::import::plugins::IdentitySubsystemPlugin;
 use crate::performance::frame_measurements::FrameMeasurements;
-use crate::performance::init_performance_tracing;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
+use crate::performance::{WorkCounts, init_performance_tracing};
 observe! {
     use crate::performance::allowed;
     use crate::performance::update_history::UpdateHistory;
@@ -131,6 +131,14 @@ pub struct BevyApp {
 }
 
 impl BevyApp {
+    pub(crate) fn work_counts(&self) -> Option<WorkCounts> {
+        self.app
+            .as_ref()?
+            .world()
+            .get_resource::<WorkCounts>()
+            .cloned()
+    }
+
     pub(crate) fn measurements_for_frame(&self, _frame: u64) -> FrameMeasurements {
         observe! {
             let update = self.update_history.latest()
@@ -475,6 +483,12 @@ impl INode for BevyApp {
             );
             return;
         };
+        // Features can register names when their plugins are built.
+        observe! {
+            if self.update_history.enabled() {
+                app.init_resource::<WorkCounts>();
+            }
+        }
         app_builder(&mut app);
 
         // .add_plugins(GodotSignalsPlugin)

@@ -7,6 +7,7 @@ use crate::performance::benchmark::{
     BenchmarkAggregateReport, BenchmarkFrameReport, BenchmarkGameplayStateReport,
     BenchmarkPhaseReport, BenchmarkReport, BenchmarkSystemReportStats, FramePacing, FrameTiming,
 };
+use crate::performance::work_counts::WorkRow;
 use std::fs;
 use std::path::Path;
 
@@ -41,6 +42,7 @@ fn build_yaml_report(report_data: &BenchmarkReport) -> String {
     report.push_str(&format!("  time_scale: {:.3}\n", report_data.time_scale));
     report.push_str(&format!("  display: {}\n", report_data.display));
     write_frame_report(&mut report, &report_data.frames, "  ");
+    write_work_counts(&mut report, report_data.work_rows.as_deref());
     report.push_str(&format!(
         "  cpu_time_total_ms: {:.6}\n",
         report_data.cpu_time_total_ms
@@ -176,6 +178,22 @@ fn write_aggregate_report(report: &mut String, aggregate: &BenchmarkAggregateRep
         "{indent}cpu_time_total_ms: {:.6}\n",
         aggregate.cpu_time_total_ms
     ));
+}
+
+fn write_work_counts(report: &mut String, rows: Option<&[WorkRow]>) {
+    match rows {
+        None => report.push_str("  work_counts: null\n"),
+        Some([]) => report.push_str("  work_counts: []\n"),
+        Some(rows) => {
+            report.push_str("  work_counts:\n");
+            for row in rows {
+                report.push_str(&format!(
+                    "    - feature: \"{}\"\n      operation: \"{}\"\n      source: {}\n      count: {}\n",
+                    yaml_escape(&row.feature), yaml_escape(&row.operation), row.source, row.count,
+                ));
+            }
+        }
+    }
 }
 
 fn write_frame_report(report: &mut String, frames: &BenchmarkFrameReport, indent: &str) {
