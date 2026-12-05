@@ -505,6 +505,12 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     self.revision_cache.remove(&entity_id);
                 }
 
+                /// Count the published entities without copying their IDs.
+                #[func]
+                fn get_known_entity_count(&self) -> i64 {
+                    self.published_id_set.len() as i64
+                }
+
                 #[func]
                 fn get_known_entity_ids(&self) -> PackedInt64Array {
                     let mut out = PackedInt64Array::new();
