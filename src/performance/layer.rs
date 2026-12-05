@@ -408,9 +408,16 @@ pub fn set_benchmark_capture_time_scale_for_scope(scope_id: AppScopeId, time_sca
 
 /// Returns the labels currently used for one Bevy app's benchmark samples.
 pub fn benchmark_capture_phase_key_for_scope(scope_id: AppScopeId) -> Option<BenchmarkPhaseKey> {
+    with_benchmark_capture_phase_key(scope_id, Clone::clone)
+}
+
+pub(crate) fn with_benchmark_capture_phase_key<T>(
+    scope_id: AppScopeId,
+    read: impl FnOnce(&BenchmarkPhaseKey) -> T,
+) -> Option<T> {
     BENCHMARK_CAPTURE_PHASE_BY_SCOPE
         .get(&scope_id)
-        .map(|phase| phase.value().clone())
+        .map(|phase| read(phase.value()))
 }
 
 /// Returns and clears all benchmark samples for one Bevy app.

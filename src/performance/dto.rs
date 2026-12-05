@@ -81,6 +81,8 @@ pub struct PerformanceMetrics {
     refresh_interval_sec: f64,
 
     time_accum: f64,
+    bevy_app: Option<Gd<BevyApp>>,
+    scope_id: AppScopeId,
     work_counts: Option<WorkCounts>,
     godot_counter_map: BTreeMap<(String, String), Gd<PerformanceWorkCounter>>,
 
@@ -104,6 +106,8 @@ impl INode for PerformanceMetrics {
         Self {
             refresh_interval_sec: 0.25,
             time_accum: 0.0,
+            bevy_app: None,
+            scope_id: GLOBAL_APP_SCOPE_ID,
             work_counts: None,
             godot_counter_map: BTreeMap::new(),
             base,
@@ -111,15 +115,21 @@ impl INode for PerformanceMetrics {
     }
 
     fn enter_tree(&mut self) {
-        if allowed() {
-            let host = self.base().clone().upcast::<Node>();
-            self.work_counts = BevyApp::resolve(&host)
-                .ok()
-                .and_then(|app| app.bind().work_counts());
+        if !allowed() {
+            return;
+        }
+        let host = self.base().clone().upcast::<Node>();
+        self.bevy_app = BevyApp::resolve(&host).ok();
+        if let Some(app) = &self.bevy_app {
+            let app = app.bind();
+            self.scope_id = app.performance_scope_id();
+            self.work_counts = app.work_counts();
         }
     }
 
     fn exit_tree(&mut self) {
+        self.bevy_app = None;
+        self.scope_id = GLOBAL_APP_SCOPE_ID;
         self.work_counts = None;
         self.godot_counter_map.clear();
     }
@@ -147,30 +157,21 @@ impl INode for PerformanceMetrics {
 
 #[godot_api]
 impl PerformanceMetrics {
-    fn resolve_scope_id(&self) -> AppScopeId {
-        let host = self.base().clone().upcast::<Node>();
-        let Ok(app) = crate::app::BevyApp::resolve(&host) else {
-            return GLOBAL_APP_SCOPE_ID;
-        };
-
-        app.bind().performance_scope_id()
-    }
-
     /// Read complete-update observations after a sequence number without consuming them.
     #[func]
     pub fn get_update_timings(&self, after_sequence: i64) -> Gd<BevyUpdateSnapshot> {
-        let host = self.base().clone().upcast::<Node>();
-        match BevyApp::resolve(&host) {
-            Ok(app) => app.bind().update_timings(after_sequence),
-            Err(_) => BevyUpdateSnapshot::unavailable(),
-        }
+        self.bevy_app
+            .as_ref()
+            .map_or_else(BevyUpdateSnapshot::unavailable, |app| {
+                app.bind().update_timings(after_sequence)
+            })
     }
 
     /// Timings observed on the requested Godot process frame. Missing keys mean unavailable.
     #[func]
     fn get_frame_measurements(&self, process_frame: u64) -> VarDictionary {
-        let host = self.base().clone().upcast::<Node>();
-        BevyApp::resolve(&host)
+        self.bevy_app
+            .as_ref()
             .map(|app| {
                 app.bind()
                     .measurements_for_frame(process_frame)
@@ -206,9 +207,8 @@ impl PerformanceMetrics {
     }
 
     fn build_metrics_snapshot(&self) -> Array<Gd<SystemPerformanceEntryDto>> {
-        let scope_id = self.resolve_scope_id();
         let mut arr: Array<Gd<SystemPerformanceEntryDto>> = Array::new();
-        for entry in get_sorted_metrics_for_scope(scope_id) {
+        for entry in get_sorted_metrics_for_scope(self.scope_id) {
             arr.push(&Gd::<SystemPerformanceEntryDto>::from(entry));
         }
         arr

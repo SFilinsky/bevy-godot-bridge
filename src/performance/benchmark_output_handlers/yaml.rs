@@ -4,9 +4,13 @@ observe! {
 }
 use super::BenchmarkOutputHandler;
 use crate::performance::benchmark::{
-    BenchmarkAggregateReport, BenchmarkFrameReport, BenchmarkGameplayStateReport,
-    BenchmarkPhaseReport, BenchmarkReport, BenchmarkSystemReportStats, FramePacing, FrameTiming,
+    BenchmarkAggregateReport, BenchmarkGameplayStateReport, BenchmarkPhaseReport, BenchmarkReport,
+    BenchmarkSystemReportStats,
 };
+use crate::performance::benchmark_frames::{
+    BenchmarkFrameReport, FRAME_BUDGET_LIST, FramePacing, FrameTiming,
+};
+use crate::performance::metric_summary::MetricSummary;
 use crate::performance::work_counts::WorkRow;
 use std::fs;
 use std::path::Path;
@@ -140,19 +144,9 @@ fn write_phase_report(report: &mut String, phase_report: &BenchmarkPhaseReport) 
         yaml_escape(&phase_report.phase_name)
     ));
 
-    if !phase_report.gameplay_state_report_list.is_empty() {
-        report.push_str("    gameplay_states:\n");
-        for gameplay_state_report in &phase_report.gameplay_state_report_list {
-            write_gameplay_state_report(report, gameplay_state_report);
-        }
-        return;
-    }
-
-    write_aggregate_report(report, &phase_report.aggregate, "    ");
-    report.push_str("    systems:\n");
-
-    for system in &phase_report.aggregate.system_stat_list {
-        write_system_report(report, system, "      ");
+    report.push_str("    gameplay_states:\n");
+    for gameplay_state_report in &phase_report.gameplay_state_report_list {
+        write_gameplay_state_report(report, gameplay_state_report);
     }
 }
 
@@ -209,9 +203,17 @@ fn write_frame_report(report: &mut String, frames: &BenchmarkFrameReport, indent
     report.push_str(&format!("{indent}frames_without_fixed_simulation:\n"));
     write_frame_pacing(report, &frames.without_fixed_simulation, &nested_indent);
     report.push_str(&format!("{indent}bevy_updates_with_fixed_simulation:\n"));
-    let updates = &frames.fixed_simulation_update_cost;
-    report.push_str(&format!("{nested_indent}count: {}\n", updates.count));
-    write_tail(report, updates, &nested_indent, "update");
+    report.push_str(&format!(
+        "{nested_indent}count: {}\n",
+        frames.fixed_update_count
+    ));
+    write_tail(
+        report,
+        frames.fixed_update_count,
+        &frames.fixed_update_summary,
+        &nested_indent,
+        "update",
+    );
     if frames.slowest_frame_list.is_empty() {
         report.push_str(&format!("{indent}slowest_frames: []\n"));
         return;
@@ -253,14 +255,9 @@ fn write_frame_pacing(report: &mut String, pacing: &FramePacing, indent: &str) {
         pacing.count,
         pacing.summary.total_ms / 1_000.0
     ));
-    write_tail(report, pacing, indent, "frame");
+    write_tail(report, pacing.count, &pacing.summary, indent, "frame");
     report.push_str(&format!("{indent}frames_over_budget:\n"));
-    for (key, over_budget) in [
-        ("over_16_67_ms", pacing.over_budget.over_16_67_ms),
-        ("over_33_33_ms", pacing.over_budget.over_33_33_ms),
-        ("over_50_ms", pacing.over_budget.over_50_ms),
-        ("over_100_ms", pacing.over_budget.over_100_ms),
-    ] {
+    for ((key, _), over_budget) in FRAME_BUDGET_LIST.into_iter().zip(pacing.over_budget) {
         let percent = if pacing.count == 0 {
             "null".to_owned()
         } else {
@@ -272,13 +269,19 @@ fn write_frame_pacing(report: &mut String, pacing: &FramePacing, indent: &str) {
     }
 }
 
-fn write_tail(report: &mut String, pacing: &FramePacing, indent: &str, sample_name: &str) {
+fn write_tail(
+    report: &mut String,
+    count: usize,
+    summary: &MetricSummary,
+    indent: &str,
+    sample_name: &str,
+) {
     for (stat, milliseconds) in [
-        ("p95", pacing.summary.p95_ms),
-        ("p99", pacing.summary.p99_ms),
-        ("max", pacing.summary.max_ms),
+        ("p95", summary.p95_ms),
+        ("p99", summary.p99_ms),
+        ("max", summary.max_ms),
     ] {
-        let value = if pacing.count == 0 {
+        let value = if count == 0 {
             "null".to_owned()
         } else {
             format!("{milliseconds:.6}")
@@ -361,7 +364,8 @@ fn yaml_escape(value: &impl ToString) -> String {
 #[cfg(test)]
 mod tests {
     use super::write_system_report;
-    use crate::performance::benchmark::{BenchmarkSystemReportStats, MetricSummary};
+    use crate::performance::benchmark::BenchmarkSystemReportStats;
+    use crate::performance::metric_summary::MetricSummary;
 
     #[test]
     fn saved_rows_say_whether_their_time_is_included_in_the_total() {

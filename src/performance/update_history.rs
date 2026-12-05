@@ -64,10 +64,12 @@ impl UpdateHistory {
     }
 
     pub fn samples_after(&self, sequence: u64) -> impl Iterator<Item = Sample> + '_ {
-        self.sample_list
-            .iter()
-            .filter(move |sample| sample.sequence > sequence)
-            .copied()
+        // Sequences stay consecutive when the history drops samples from its front.
+        let skip = self.sample_list.front().map_or(0, |first| {
+            sequence.saturating_sub(first.sequence - 1)
+        });
+        let start = skip.min(self.sample_list.len() as u64) as usize;
+        self.sample_list.range(start..).copied()
     }
 
     fn record(&mut self, end_seconds: f64, frame: u64, timing: UpdateTiming) {
@@ -127,6 +129,9 @@ mod tests {
         }
         assert_eq!(history.samples_after(0).count(), CAPACITY);
         assert_eq!(history.samples_after(0).next().unwrap().sequence, 5);
+        assert_eq!(history.samples_after(4).count(), CAPACITY);
+        assert_eq!(history.samples_after(5).next().unwrap().sequence, 6);
+        assert_eq!(history.samples_after(u64::MAX).count(), 0);
     }
 
     #[test]

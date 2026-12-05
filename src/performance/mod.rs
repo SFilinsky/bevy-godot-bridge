@@ -29,9 +29,11 @@ observe! {
     mod startup_summary;
 }
 mod benchmark;
+mod benchmark_frames;
 mod benchmark_output_handlers;
 pub mod dto;
 pub mod layer;
+mod metric_summary;
 mod ui;
 mod work_counts;
 
