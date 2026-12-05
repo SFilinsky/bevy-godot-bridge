@@ -8,6 +8,11 @@
 //! These tools collect numbers only. Your game decides which timings are good
 //! enough.
 //!
+//! Benchmarks measure complete Godot loop intervals. When the measured Bevy app
+//! ran during an interval, the report shows whether that update ran any fixed
+//! simulation steps. The cost of the whole update is timed once, even when it
+//! runs several steps. Report readers can compare frame stalls with Bevy costs.
+//!
 //! A report's `cpu_time_total_ms` sums recorded independent work, not every CPU
 //! task in the process. Use the detail recorder for work already included in
 //! another timer. Details remain visible with `included_in_cpu_total: false`;

@@ -10,6 +10,7 @@ pub(crate) struct Sample {
     pub sequence: u64,
     pub end_seconds: f64,
     pub duration_ms: f64,
+    pub ran_fixed_simulation: bool,
 }
 
 pub(crate) struct UpdateHistory {
@@ -35,12 +36,13 @@ impl UpdateHistory {
         self.enabled.then(Instant::now)
     }
 
-    pub fn finish(&mut self, started: Option<Instant>) {
+    pub fn finish(&mut self, started: Option<Instant>, ran_fixed_simulation: bool) {
         if let Some(started) = started {
             let ended = Instant::now();
             self.record(
                 ended.duration_since(self.origin).as_secs_f64(),
                 ended.duration_since(started).as_secs_f64() * 1000.0,
+                ran_fixed_simulation,
             );
         }
     }
@@ -56,6 +58,10 @@ impl UpdateHistory {
         self.retained_since_seconds
     }
 
+    pub fn latest(&self) -> Option<Sample> {
+        self.sample_list.back().copied()
+    }
+
     pub fn samples_after(&self, sequence: u64) -> impl Iterator<Item = Sample> + '_ {
         self.sample_list
             .iter()
@@ -63,7 +69,7 @@ impl UpdateHistory {
             .copied()
     }
 
-    fn record(&mut self, end_seconds: f64, duration_ms: f64) {
+    fn record(&mut self, end_seconds: f64, duration_ms: f64, ran_fixed_simulation: bool) {
         // Drop expired entries before allocating, and cap pathological uncapped runs.
         while self
             .sample_list
@@ -80,6 +86,7 @@ impl UpdateHistory {
             sequence: self.sequence,
             end_seconds,
             duration_ms,
+            ran_fixed_simulation,
         });
     }
 }
@@ -91,20 +98,22 @@ mod tests {
     #[test]
     fn retains_boundary_and_sequences_without_adding_nested_work() {
         let mut history = UpdateHistory::new(true);
-        history.record(1.0, 5.0);
-        history.record(30.0, 2.0);
-        history.record(31.0, 3.0);
+        history.record(1.0, 5.0, true);
+        history.record(30.0, 2.0, false);
+        history.record(31.0, 3.0, true);
         let samples: Vec<_> = history.samples_after(1).collect();
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].sequence, 2);
+        assert!(!samples[0].ran_fixed_simulation);
         assert_eq!(samples[1].duration_ms, 3.0);
+        assert!(history.latest().unwrap().ran_fixed_simulation);
     }
 
     #[test]
     fn bounds_memory_and_exposes_sequence_gap() {
         let mut history = UpdateHistory::new(true);
         for _ in 0..CAPACITY + 4 {
-            history.record(1.0, 0.1);
+            history.record(1.0, 0.1, false);
         }
         assert_eq!(history.samples_after(0).count(), CAPACITY);
         assert_eq!(history.samples_after(0).next().unwrap().sequence, 5);
@@ -113,7 +122,7 @@ mod tests {
     #[test]
     fn disabled_source_does_not_measure() {
         let mut history = UpdateHistory::new(false);
-        history.finish(history.begin());
+        history.finish(history.begin(), true);
         assert_eq!(history.samples_after(0).count(), 0);
     }
 }

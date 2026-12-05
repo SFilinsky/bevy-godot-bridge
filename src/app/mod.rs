@@ -15,7 +15,8 @@ use crate::import::plugins::IdentitySubsystemPlugin;
 use crate::performance::init_performance_tracing;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
 observe! {
-    use crate::performance::{allowed, update_history::UpdateHistory};
+    use crate::performance::allowed;
+    use crate::performance::update_history::{Sample, UpdateHistory};
     use crate::performance::{
         requested,
         startup::{Kind, app_span, attach_app, level_span},
@@ -116,6 +117,12 @@ pub struct BevyApp {
 }
 
 impl BevyApp {
+    observe! {
+        pub(crate) fn latest_update_timing(&self) -> Option<Sample> {
+            self.update_history.latest()
+        }
+    }
+
     /// Raw update observations for independent readers; absent from production collection.
     pub(crate) fn update_timings(&self, after_sequence: i64) -> Gd<BevyUpdateSnapshot> {
         observe! { return BevyUpdateSnapshot::read(&self.update_history, after_sequence); }
@@ -502,14 +509,25 @@ impl INode for BevyApp {
             let _scope_guard = enter_app_scope(self.performance_scope_id);
             observe! { let _update = app_span(self.performance_scope_id, "Bevy update"); }
             // Measure the outer update once; nested systems must not inflate its total.
-            observe! { let update_started = self.update_history.begin(); }
+            observe! {
+                // Bevy advances this clock only when it runs a fixed step. One
+                // outer update can run several steps, so time the update once.
+                let fixed_before = self.update_history.enabled()
+                    .then(|| app.world().resource::<Time<Fixed>>().elapsed());
+                let update_started = self.update_history.begin();
+            }
             if let Err(e) = catch_unwind(AssertUnwindSafe(|| app.update())) {
                 self.app = None;
 
                 eprintln!("bevy app update panicked");
                 resume_unwind(e);
             }
-            observe! { self.update_history.finish(update_started); }
+            observe! {
+                let ran_fixed_simulation = fixed_before.is_some_and(|before| {
+                    app.world().resource::<Time<Fixed>>().elapsed() > before
+                });
+                self.update_history.finish(update_started, ran_fixed_simulation);
+            }
             app.world_mut().remove_resource::<GodotVisualFrame>();
         }
     }

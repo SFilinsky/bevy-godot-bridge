@@ -1,5 +1,5 @@
 //! Raw completed-update samples; Godot owns window calculations and wording.
-use godot::builtin::{PackedFloat64Array, PackedInt64Array};
+use godot::builtin::{PackedByteArray, PackedFloat64Array, PackedInt64Array};
 use godot::classes::RefCounted;
 use godot::obj::{Base, Gd, NewGd};
 use godot::prelude::GodotClass;
@@ -22,6 +22,9 @@ pub struct BevyUpdateSnapshot {
     end_seconds_list: PackedFloat64Array,
     #[var]
     duration_ms_list: PackedFloat64Array,
+    /// A 1 marks an update that ran at least one fixed simulation step.
+    #[var]
+    ran_fixed_simulation_list: PackedByteArray,
 }
 
 impl BevyUpdateSnapshot {
@@ -43,6 +46,7 @@ observe! {
                     target.sequence_list.push(sample.sequence as i64);
                     target.end_seconds_list.push(sample.end_seconds);
                     target.duration_ms_list.push(sample.duration_ms);
+                    target.ran_fixed_simulation_list.push(u8::from(sample.ran_fixed_simulation));
                 }
             }
             result

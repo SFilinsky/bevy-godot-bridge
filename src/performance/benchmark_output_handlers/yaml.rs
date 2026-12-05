@@ -4,8 +4,8 @@ observe! {
 }
 use super::BenchmarkOutputHandler;
 use crate::performance::benchmark::{
-    BenchmarkAggregateReport, BenchmarkGameplayStateReport, BenchmarkPhaseReport, BenchmarkReport,
-    BenchmarkSystemReportStats,
+    BenchmarkAggregateReport, BenchmarkFrameReport, BenchmarkGameplayStateReport,
+    BenchmarkPhaseReport, BenchmarkReport, BenchmarkSystemReportStats, FramePacing,
 };
 use std::fs;
 use std::path::Path;
@@ -24,7 +24,7 @@ impl BenchmarkOutputHandler for YamlBenchmarkOutputHandler {
 
 fn build_yaml_report(report_data: &BenchmarkReport) -> String {
     let mut report = String::new();
-    report.push_str("benchmark:\n");
+    report.push_str("schema: 2\nbenchmark:\n");
     report.push_str("  cpu_time_scope: recorded_non_overlapping_work\n");
     report.push_str(&format!(
         "  scene_id: \"{}\"\n",
@@ -39,52 +39,8 @@ fn build_yaml_report(report_data: &BenchmarkReport) -> String {
         report_data.configured_duration_seconds
     ));
     report.push_str(&format!("  time_scale: {:.3}\n", report_data.time_scale));
-    report.push_str(&format!("  frames_total: {}\n", report_data.frames_total));
-    report.push_str(&format!(
-        "  average_frame_ms: {:.6}\n",
-        report_data.frame_summary.average_ms
-    ));
-    report.push_str(&format!(
-        "  min_frame_ms: {:.6}\n",
-        report_data.frame_summary.min_ms
-    ));
-    report.push_str(&format!(
-        "  max_frame_ms: {:.6}\n",
-        report_data.frame_summary.max_ms
-    ));
-    report.push_str(&format!(
-        "  p50_frame_ms: {:.6}\n",
-        report_data.frame_summary.p50_ms
-    ));
-    report.push_str(&format!(
-        "  p90_frame_ms: {:.6}\n",
-        report_data.frame_summary.p90_ms
-    ));
-    report.push_str(&format!(
-        "  p95_frame_ms: {:.6}\n",
-        report_data.frame_summary.p95_ms
-    ));
-    report.push_str(&format!(
-        "  p99_frame_ms: {:.6}\n",
-        report_data.frame_summary.p99_ms
-    ));
-    report.push_str("  frames_over_budget:\n");
-    report.push_str(&format!(
-        "    over_16_67_ms: {}\n",
-        report_data.frames_over_budget.over_16_67_ms
-    ));
-    report.push_str(&format!(
-        "    over_33_33_ms: {}\n",
-        report_data.frames_over_budget.over_33_33_ms
-    ));
-    report.push_str(&format!(
-        "    over_50_ms: {}\n",
-        report_data.frames_over_budget.over_50_ms
-    ));
-    report.push_str(&format!(
-        "    over_100_ms: {}\n",
-        report_data.frames_over_budget.over_100_ms
-    ));
+    report.push_str(&format!("  display: {}\n", report_data.display));
+    write_frame_report(&mut report, &report_data.frames, "  ");
     report.push_str(&format!(
         "  cpu_time_total_ms: {:.6}\n",
         report_data.cpu_time_total_ms
@@ -215,64 +171,69 @@ fn write_gameplay_state_report(
 }
 
 fn write_aggregate_report(report: &mut String, aggregate: &BenchmarkAggregateReport, indent: &str) {
-    let nested_indent = format!("{indent}  ");
-    report.push_str(&format!(
-        "{indent}duration_seconds: {:.3}\n",
-        aggregate.duration_seconds
-    ));
-    report.push_str(&format!(
-        "{indent}frames_total: {}\n",
-        aggregate.frames_total
-    ));
-    report.push_str(&format!(
-        "{indent}average_frame_ms: {:.6}\n",
-        aggregate.frame_summary.average_ms
-    ));
-    report.push_str(&format!(
-        "{indent}min_frame_ms: {:.6}\n",
-        aggregate.frame_summary.min_ms
-    ));
-    report.push_str(&format!(
-        "{indent}max_frame_ms: {:.6}\n",
-        aggregate.frame_summary.max_ms
-    ));
-    report.push_str(&format!(
-        "{indent}p50_frame_ms: {:.6}\n",
-        aggregate.frame_summary.p50_ms
-    ));
-    report.push_str(&format!(
-        "{indent}p90_frame_ms: {:.6}\n",
-        aggregate.frame_summary.p90_ms
-    ));
-    report.push_str(&format!(
-        "{indent}p95_frame_ms: {:.6}\n",
-        aggregate.frame_summary.p95_ms
-    ));
-    report.push_str(&format!(
-        "{indent}p99_frame_ms: {:.6}\n",
-        aggregate.frame_summary.p99_ms
-    ));
-    report.push_str(&format!("{indent}frames_over_budget:\n"));
-    report.push_str(&format!(
-        "{nested_indent}over_16_67_ms: {}\n",
-        aggregate.frames_over_budget.over_16_67_ms
-    ));
-    report.push_str(&format!(
-        "{nested_indent}over_33_33_ms: {}\n",
-        aggregate.frames_over_budget.over_33_33_ms
-    ));
-    report.push_str(&format!(
-        "{nested_indent}over_50_ms: {}\n",
-        aggregate.frames_over_budget.over_50_ms
-    ));
-    report.push_str(&format!(
-        "{nested_indent}over_100_ms: {}\n",
-        aggregate.frames_over_budget.over_100_ms
-    ));
+    write_frame_report(report, &aggregate.frames, indent);
     report.push_str(&format!(
         "{indent}cpu_time_total_ms: {:.6}\n",
         aggregate.cpu_time_total_ms
     ));
+}
+
+fn write_frame_report(report: &mut String, frames: &BenchmarkFrameReport, indent: &str) {
+    write_frame_pacing(report, &frames.all, indent);
+    report.push_str(&format!(
+        "{indent}frames_without_observed_bevy_update: {}\n",
+        frames.without_observed_update
+    ));
+
+    let nested_indent = format!("{indent}  ");
+    report.push_str(&format!("{indent}frames_with_fixed_simulation:\n"));
+    write_frame_pacing(report, &frames.with_fixed_simulation, &nested_indent);
+    report.push_str(&format!("{indent}frames_without_fixed_simulation:\n"));
+    write_frame_pacing(report, &frames.without_fixed_simulation, &nested_indent);
+    report.push_str(&format!("{indent}bevy_updates_with_fixed_simulation:\n"));
+    let updates = &frames.fixed_simulation_update_cost;
+    report.push_str(&format!("{nested_indent}count: {}\n", updates.count));
+    write_tail(report, updates, &nested_indent, "update");
+}
+
+fn write_frame_pacing(report: &mut String, pacing: &FramePacing, indent: &str) {
+    report.push_str(&format!(
+        "{indent}frames_total: {}\n{indent}wall_seconds: {:.3}\n",
+        pacing.count,
+        pacing.summary.total_ms / 1_000.0
+    ));
+    write_tail(report, pacing, indent, "frame");
+    report.push_str(&format!("{indent}frames_over_budget:\n"));
+    for (key, over_budget) in [
+        ("over_16_67_ms", pacing.over_budget.over_16_67_ms),
+        ("over_33_33_ms", pacing.over_budget.over_33_33_ms),
+        ("over_50_ms", pacing.over_budget.over_50_ms),
+        ("over_100_ms", pacing.over_budget.over_100_ms),
+    ] {
+        let percent = if pacing.count == 0 {
+            "null".to_owned()
+        } else {
+            format!("{:.3}", 100.0 * over_budget as f64 / pacing.count as f64)
+        };
+        report.push_str(&format!(
+            "{indent}  {key}: {over_budget}\n{indent}  percent_{key}: {percent}\n"
+        ));
+    }
+}
+
+fn write_tail(report: &mut String, pacing: &FramePacing, indent: &str, sample_name: &str) {
+    for (stat, milliseconds) in [
+        ("p95", pacing.summary.p95_ms),
+        ("p99", pacing.summary.p99_ms),
+        ("max", pacing.summary.max_ms),
+    ] {
+        let value = if pacing.count == 0 {
+            "null".to_owned()
+        } else {
+            format!("{milliseconds:.6}")
+        };
+        report.push_str(&format!("{indent}{stat}_{sample_name}_ms: {value}\n"));
+    }
 }
 
 fn write_system_report(report: &mut String, system: &BenchmarkSystemReportStats, indent: &str) {
