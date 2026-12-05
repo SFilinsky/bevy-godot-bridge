@@ -32,6 +32,7 @@ observe! {
     use std::time::Instant;
     use godot::classes::{Engine, Time};
     use crate::performance::allowed;
+    use crate::performance::frame_measurements::DeliveryTiming;
     use crate::performance::layer::{
         record_detail_duration_for_current_scope, record_system_duration_for_current_scope,
     };
@@ -102,6 +103,11 @@ pub struct UpdateDispatcher {
     value_batches: ValueBatchRegistry,
     scope_id: u64,
     last_delivery_ms: f64,
+    #[cfg(any(
+        all(debug_assertions, feature = "dev-observability"),
+        feature = "profiled-release"
+    ))]
+    last_frame_delivery: Option<(u64, DeliveryTiming)>,
     monitor_name: Option<StringName>,
     max_delay_usec: u64,
     max_delay_frames: u64,
@@ -163,6 +169,28 @@ impl UpdateDispatcher {
         self.state_publications.clear();
         self.message_publications.clear();
         self.value_batches = ValueBatchRegistry::default();
+        observe! { self.last_frame_delivery = None; }
+    }
+
+    observe! {
+        pub(crate) fn delivery_in_frame(&self, frame: u64) -> Option<DeliveryTiming> {
+            self.last_frame_delivery
+                .filter(|(observed_frame, _)| *observed_frame == frame)
+                .map(|(_, timing)| timing)
+        }
+
+
+        fn finish_frame_delivery(&mut self, milliseconds: f64, queue_wait_usec: u64) {
+            if self.monitor_name.is_some() {
+                let frame = Engine::singleton().get_process_frames();
+                let previous = self.delivery_in_frame(frame);
+                let timing = DeliveryTiming {
+                    milliseconds: milliseconds + previous.map_or(0.0, |sample| sample.milliseconds),
+                    queue_wait_usec: queue_wait_usec.max(previous.map_or(0, |sample| sample.queue_wait_usec)),
+                };
+                self.last_frame_delivery = Some((frame, timing));
+            }
+        }
     }
 }
 
@@ -209,6 +237,11 @@ impl INode for UpdateDispatcher {
             value_batches: ValueBatchRegistry::default(),
             scope_id: 0,
             last_delivery_ms: 0.0,
+            #[cfg(any(
+                all(debug_assertions, feature = "dev-observability"),
+                feature = "profiled-release"
+            ))]
+            last_frame_delivery: None,
             monitor_name: None,
             max_delay_usec: 0,
             max_delay_frames: 0,
@@ -249,6 +282,7 @@ impl UpdateDispatcher {
                 && !owner.message_publications.pending()
                 && !owner.value_batches.pending()
             {
+                observe! { owner.finish_frame_delivery(0.0, 0); }
                 return;
             }
             (
@@ -258,9 +292,10 @@ impl UpdateDispatcher {
             )
         };
         let _scope = enter_app_scope(scope_id);
-        observe! { let started = Instant::now(); let publication_started = Instant::now(); }
         observe! {
-            let queue_wait = states.longest_wait_usec().max(notices.longest_wait_usec());
+            let started = Instant::now();
+            let publication_started = started;
+            let mut queue_wait = states.longest_wait_usec().max(notices.longest_wait_usec());
             let mut owner = this.bind_mut();
             owner.max_delay_usec = owner.max_delay_usec.max(queue_wait);
             drop(owner);
@@ -281,8 +316,9 @@ impl UpdateDispatcher {
             owner.last_delivery_ms = 0.0;
             observe! {
                 if let Some((usec, frame)) = owner.value_batches.pending_since() {
-                owner.max_delay_usec = owner.max_delay_usec.max(Time::singleton().get_ticks_usec().saturating_sub(usec));
-                owner.max_delay_frames = owner.max_delay_frames.max(Engine::singleton().get_process_frames().saturating_sub(frame));
+                    queue_wait = queue_wait.max(Time::singleton().get_ticks_usec().saturating_sub(usec));
+                    owner.max_delay_usec = owner.max_delay_usec.max(queue_wait);
+                    owner.max_delay_frames = owner.max_delay_frames.max(Engine::singleton().get_process_frames().saturating_sub(frame));
                 }
             }
             owner.value_batches.deliveries()
@@ -298,11 +334,13 @@ impl UpdateDispatcher {
                 }
             }
         }
-        if this.is_instance_valid() {
-            let mut owner = this.bind_mut();
-            observe! {
+        observe! {
+            if this.is_instance_valid() {
                 let duration = started.elapsed();
-                owner.last_delivery_ms = duration.as_secs_f64() * 1000.0;
+                let mut owner = this.bind_mut();
+                let milliseconds = duration.as_secs_f64() * 1000.0;
+                owner.last_delivery_ms = milliseconds;
+                owner.finish_frame_delivery(milliseconds, queue_wait);
                 record_system_duration_for_current_scope("Godot export: deliver changed features", duration);
             }
         }

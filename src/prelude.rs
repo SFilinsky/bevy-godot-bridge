@@ -42,6 +42,7 @@ pub use crate::performance::layer::{
     set_benchmark_capture_gameplay_phase_for_current_scope,
     set_benchmark_capture_phase_for_current_scope, set_benchmark_capture_phase_for_scope,
 };
+pub use crate::performance::{WorkCounter, WorkCounts};
 pub use crate::scene::GodotScene;
 pub use crate::scene::children::collect_children;
 pub use crate::scene::handles::{ErasedGd, ErasedGdResource};

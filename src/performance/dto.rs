@@ -1,12 +1,14 @@
 //! Godot objects for reading Bevy system timings.
 
 use super::allowed;
+use super::work_counts::{PerformanceWorkCounter, PerformanceWorkWindow, WorkCounts};
 use crate::app::BevyApp;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
-use godot::builtin::{Array, GString};
+use godot::builtin::{Array, GString, VarDictionary};
 use godot::classes::{INode, Node};
 use godot::obj::{Base, Gd, NewGd};
 use godot::prelude::*;
+use std::collections::BTreeMap;
 
 use crate::performance::layer::{
     AppScopeId, GLOBAL_APP_SCOPE_ID, SystemMetricsEntry, get_sorted_metrics,
@@ -79,6 +81,10 @@ pub struct PerformanceMetrics {
     refresh_interval_sec: f64,
 
     time_accum: f64,
+    bevy_app: Option<Gd<BevyApp>>,
+    scope_id: AppScopeId,
+    work_counts: Option<WorkCounts>,
+    godot_counter_map: BTreeMap<(String, String), Gd<PerformanceWorkCounter>>,
 
     #[base]
     base: Base<Node>,
@@ -100,8 +106,32 @@ impl INode for PerformanceMetrics {
         Self {
             refresh_interval_sec: 0.25,
             time_accum: 0.0,
+            bevy_app: None,
+            scope_id: GLOBAL_APP_SCOPE_ID,
+            work_counts: None,
+            godot_counter_map: BTreeMap::new(),
             base,
         }
+    }
+
+    fn enter_tree(&mut self) {
+        if !allowed() {
+            return;
+        }
+        let host = self.base().clone().upcast::<Node>();
+        self.bevy_app = BevyApp::resolve(&host).ok();
+        if let Some(app) = &self.bevy_app {
+            let app = app.bind();
+            self.scope_id = app.performance_scope_id();
+            self.work_counts = app.work_counts();
+        }
+    }
+
+    fn exit_tree(&mut self) {
+        self.bevy_app = None;
+        self.scope_id = GLOBAL_APP_SCOPE_ID;
+        self.work_counts = None;
+        self.godot_counter_map.clear();
     }
 
     fn ready(&mut self) {
@@ -127,29 +157,58 @@ impl INode for PerformanceMetrics {
 
 #[godot_api]
 impl PerformanceMetrics {
-    fn resolve_scope_id(&self) -> AppScopeId {
-        let host = self.base().clone().upcast::<Node>();
-        let Ok(app) = crate::app::BevyApp::resolve(&host) else {
-            return GLOBAL_APP_SCOPE_ID;
-        };
-
-        app.bind().performance_scope_id()
-    }
-
     /// Read complete-update observations after a sequence number without consuming them.
     #[func]
     pub fn get_update_timings(&self, after_sequence: i64) -> Gd<BevyUpdateSnapshot> {
-        let host = self.base().clone().upcast::<Node>();
-        match BevyApp::resolve(&host) {
-            Ok(app) => app.bind().update_timings(after_sequence),
-            Err(_) => BevyUpdateSnapshot::unavailable(),
-        }
+        self.bevy_app
+            .as_ref()
+            .map_or_else(BevyUpdateSnapshot::unavailable, |app| {
+                app.bind().update_timings(after_sequence)
+            })
+    }
+
+    /// Timings observed on the requested Godot process frame. Missing keys mean unavailable.
+    #[func]
+    fn get_frame_measurements(&self, process_frame: u64) -> VarDictionary {
+        self.bevy_app
+            .as_ref()
+            .map(|app| {
+                app.bind()
+                    .measurements_for_frame(process_frame)
+                    .to_dictionary()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Register or reuse a named Godot counter for this app. Keep the handle and add in batches.
+    #[func]
+    fn work_counter(
+        &mut self,
+        feature: GString,
+        operation: GString,
+    ) -> Option<Gd<PerformanceWorkCounter>> {
+        let counts = self.work_counts.as_ref()?;
+        let key = (feature.to_string(), operation.to_string());
+        let counter =
+            self.godot_counter_map
+                .entry(key)
+                .or_insert_with_key(|(feature, operation)| {
+                    PerformanceWorkCounter::new(counts.godot_counter(feature, operation))
+                });
+        Some(counter.clone())
+    }
+
+    /// Take a baseline for one report. A disabled recorder has no baseline.
+    #[func]
+    fn start_work_count_window(&self) -> Option<Gd<PerformanceWorkWindow>> {
+        self.work_counts
+            .as_ref()
+            .map(|counts| PerformanceWorkWindow::new(counts.window()))
     }
 
     fn build_metrics_snapshot(&self) -> Array<Gd<SystemPerformanceEntryDto>> {
-        let scope_id = self.resolve_scope_id();
         let mut arr: Array<Gd<SystemPerformanceEntryDto>> = Array::new();
-        for entry in get_sorted_metrics_for_scope(scope_id) {
+        for entry in get_sorted_metrics_for_scope(self.scope_id) {
             arr.push(&Gd::<SystemPerformanceEntryDto>::from(entry));
         }
         arr
