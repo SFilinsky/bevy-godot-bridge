@@ -33,8 +33,8 @@ bridge-transport-profiling = []
 godot-apis = { path = "godot-apis" }
 memory-stats = { version = "1.2", optional = true }
 anyhow = "1"
-bevy = { version = "0.18", default-features = false, features = ["bevy_asset", "bevy_state", "bevy_log"] }
-godot = "0.4.5"
+bevy = { version = "0.20.1", default-features = false, features = ["bevy_asset", "bevy_state", "bevy_log"] }
+godot = { version = "0.5.6", features = ["api-4-7"] }
 bevy_godot4_proc_macros = { path = "./proc_macros" }
 once_cell = "1.21.3"
 dashmap = "6.0.1"

@@ -225,7 +225,7 @@ pub mod importers {
     #[derive(GodotClass)]
     #[class(base=Node)]
     pub struct EntityImporter {
-        #[var]
+        #[var(pub)]
         entity_id: i64,
 
         #[var]

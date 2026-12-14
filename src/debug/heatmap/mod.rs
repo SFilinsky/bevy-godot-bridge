@@ -470,7 +470,7 @@ pub mod plugin {
     impl Plugin for DebugHeatmapVisualizationPlugin {
         fn build(&self, app: &mut App) {
             app.init_resource::<DebugHeatmapRequests>()
-                .insert_non_send_resource(DebugHeatmapDriver::default())
+                .insert_non_send(DebugHeatmapDriver::default())
                 .add_systems(FixedPreUpdate, ensure_driver_parent)
                 .add_systems(FixedUpdate, apply_heatmaps);
         }

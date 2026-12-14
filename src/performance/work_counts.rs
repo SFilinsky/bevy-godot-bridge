@@ -99,16 +99,25 @@ pub(crate) struct WorkRow {
 
 impl WorkWindow {
     pub fn rows(&self) -> Vec<WorkRow> {
-        self.counts
-            .snapshot()
-            .into_iter()
-            .map(|(key, end)| {
-                let start = self.start.get(&key).copied().unwrap_or(0);
+        let totals = self
+            .counts
+            .totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Counters can be registered during a window, but never removed.
+        // Walk the sorted starting keys once instead of copying the totals map.
+        let mut start = self.start.iter().peekable();
+        totals
+            .iter()
+            .map(|(key, counter)| {
+                let captured = start
+                    .next_if(|(start_key, _)| *start_key == key)
+                    .map_or(0, |(_, count)| *count);
                 WorkRow {
-                    feature: key.feature,
-                    operation: key.operation,
+                    feature: key.feature.clone(),
+                    operation: key.operation.clone(),
                     source: key.source.label(),
-                    count: end.wrapping_sub(start),
+                    count: counter.0.load(Ordering::Relaxed).wrapping_sub(captured),
                 }
             })
             .collect()
@@ -131,8 +140,10 @@ impl PerformanceWorkCounter {
 #[godot_api]
 impl PerformanceWorkCounter {
     #[func]
-    fn add(&self, count: u64) {
-        self.counter.add(count);
+    fn add(&self, count: i64) {
+        if let Ok(count) = u64::try_from(count) {
+            self.counter.add(count);
+        }
     }
 }
 
@@ -161,7 +172,7 @@ impl PerformanceWorkWindow {
                 row.set("feature", count.feature);
                 row.set("operation", count.operation);
                 row.set("source", count.source);
-                row.set("count", count.count);
+                row.set("count", i64::try_from(count.count).unwrap_or(i64::MAX));
                 row
             })
             .collect()
@@ -188,5 +199,35 @@ mod tests {
         assert_eq!((rows[0].source, rows[0].count), ("rust", 3));
         assert_eq!((rows[1].source, rows[1].count), ("godot", 8));
         assert_eq!(counts.window().rows()[0].count, 0);
+    }
+
+    #[test]
+    fn report_keeps_order_and_start_values_when_counters_arrive_between_saved_keys() {
+        let counts = WorkCounts::default();
+        let middle = counts.rust_counter("b", "updates");
+        middle.add(7);
+        let last = counts.rust_counter("d", "updates");
+        last.add(9);
+        let window = counts.window();
+
+        counts.rust_counter("a", "updates").add(1);
+        middle.add(2);
+        counts.rust_counter("c", "updates").add(3);
+        last.add(4);
+
+        let rows: Vec<_> = window
+            .rows()
+            .into_iter()
+            .map(|row| (row.feature, row.count))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a".into(), 1),
+                ("b".into(), 2),
+                ("c".into(), 3),
+                ("d".into(), 4)
+            ]
+        );
     }
 }

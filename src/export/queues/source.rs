@@ -2,7 +2,7 @@
 use crate::app::BevyApp;
 use crate::data::config::DataTransferConfig;
 use crate::export::publication::ExportPublication;
-use crate::export::queues::{ExportQueue, drain_snapshots, snapshot_batch_to_dtos};
+use crate::export::queues::{ExportQueue, snapshot_batch_to_dtos};
 use crate::updates::dispatcher::UpdateDispatcher;
 use crate::updates::occurrences::OccurrenceStream;
 use crate::updates::subscriptions::{ExportValue, UpdateSubscription};
@@ -11,7 +11,6 @@ use godot::classes::Node;
 use godot::meta::ToGodot;
 use godot::obj::Gd;
 use godot_apis::updates::{UpdatePayload, UpdateReceiver};
-use std::marker::PhantomData;
 use std::rc::Rc;
 
 struct QueueBatch<C: DataTransferConfig>(Vec<C::Snapshot>);
@@ -40,7 +39,6 @@ pub struct QueueSource<C: DataTransferConfig + 'static> {
     owner_id: i64,
     stream: Rc<OccurrenceStream<QueueBatch<C>>>,
     _publication: Rc<ExportPublication>,
-    marker: PhantomData<C>,
 }
 
 impl<C: DataTransferConfig + 'static> QueueSource<C> {
@@ -62,13 +60,14 @@ impl<C: DataTransferConfig + 'static> QueueSource<C> {
             }
             let mut source_app = source_app.clone();
             source_app.bind_mut().with_world_mut(|world| {
-                let owned = world
-                    .get_non_send_resource::<ExportQueue<C::Snapshot, C>>()
-                    .is_some_and(|queue| queue.belongs_to(owner_id));
-                if !owned {
+                let Some(mut queue) = world.get_non_send_mut::<ExportQueue<C::Snapshot, C>>()
+                else {
+                    return;
+                };
+                if !queue.belongs_to(owner_id) {
                     return;
                 }
-                let values = drain_snapshots::<C>(world);
+                let values = queue.drain().collect::<Vec<_>>();
                 if !values.is_empty() {
                     stream.push(QueueBatch::<C>(values));
                 }
@@ -76,9 +75,7 @@ impl<C: DataTransferConfig + 'static> QueueSource<C> {
         });
         let mut bound = false;
         app.bind_mut().with_world_mut(|world| {
-            if let Some(mut queue) =
-                world.get_non_send_resource_mut::<ExportQueue<C::Snapshot, C>>()
-            {
+            if let Some(mut queue) = world.get_non_send_mut::<ExportQueue<C::Snapshot, C>>() {
                 queue.set_publication(&publication, owner_id);
                 bound = true;
             }
@@ -88,7 +85,6 @@ impl<C: DataTransferConfig + 'static> QueueSource<C> {
             owner_id,
             stream,
             _publication: publication,
-            marker: PhantomData,
         })
     }
 
@@ -108,7 +104,7 @@ impl<C: DataTransferConfig + 'static> QueueSource<C> {
         let mut attached = false;
         app.bind_mut().with_world_mut(|world| {
             attached = world
-                .get_non_send_resource::<ExportQueue<C::Snapshot, C>>()
+                .get_non_send::<ExportQueue<C::Snapshot, C>>()
                 .is_some_and(|queue| queue.belongs_to(self.owner_id));
         });
         attached

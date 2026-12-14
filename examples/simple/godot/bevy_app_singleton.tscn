@@ -3,4 +3,7 @@
 [node name="SimpleBevyApp" type="SimpleBevyApp" node_paths=PackedStringArray("bevy_app")]
 bevy_app = NodePath("BevyApp")
 
-[node name="BevyApp" type="BevyApp" parent="."]
+[node name="BevyApp" type="BevyApp" parent="." node_paths=PackedStringArray("update_dispatcher")]
+update_dispatcher = NodePath("UpdateDispatcher")
+
+[node name="UpdateDispatcher" type="UpdateDispatcher" parent="BevyApp"]

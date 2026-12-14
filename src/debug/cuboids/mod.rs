@@ -301,7 +301,7 @@ pub mod plugin {
     impl Plugin for DebugCuboidVisualizationPlugin {
         fn build(&self, app: &mut App) {
             app.init_resource::<DebugCuboidRequests>()
-                .insert_non_send_resource(CuboidDriver::default())
+                .insert_non_send(CuboidDriver::default())
                 .add_systems(FixedPreUpdate, ensure_parent)
                 .add_systems(FixedUpdate, apply_cuboids);
         }

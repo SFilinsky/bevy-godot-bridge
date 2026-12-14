@@ -49,6 +49,7 @@ fn define_values(
     let array = format_ident!("{config}Array");
     let variant = format_ident!("{config}Variant");
     let convert = format_ident!("{config}GodotConvert");
+    let shape = format_ident!("{config}GodotShape");
     let to_godot = format_ident!("{config}ToGodot");
     let by_value = format_ident!("{config}ByValue");
     let gd = format_ident!("{config}Gd");
@@ -120,7 +121,9 @@ fn define_values(
         use bevy_godot4::prelude::{StateInputs as #inputs, StateInput as #input, CombinedStateConfig as #config_trait,
             ExportValue as #value_trait, UpdatePayload as #payload_trait, StateMappingFn as #mapping_type};
         use godot::builtin::{Array as #array, Variant as #variant};
-        use godot::meta::{GodotConvert as #convert, ToGodot as #to_godot, ByValue as #by_value};
+        use godot::meta::{GodotConvert as #convert, ToGodot as #to_godot};
+        use godot::meta::conv::ByValue as #by_value;
+        use godot::meta::shape::GodotShape as #shape;
         use godot::obj::{Gd as #gd, Base as #base};
         use godot::classes::RefCounted as #refcounted;
         use godot::prelude::GodotClass as #class;
@@ -128,8 +131,13 @@ fn define_values(
         struct #values { #(#names: #types,)* }
         #[derive(#class)]
         #[class(base=RefCounted, no_init)]
-        struct #dto { #(#[var(get)] #names: #godot_types,)* #[base] base: #base<#refcounted> }
-        impl #convert for #values { type Via = #gd<#dto>; }
+        struct #dto { #(#[var(no_set)] #names: #godot_types,)* #[base] base: #base<#refcounted> }
+        impl #convert for #values {
+            type Via = #gd<#dto>;
+            fn godot_shape() -> #shape {
+                <Self::Via as #convert>::godot_shape()
+            }
+        }
         impl #to_godot for #values {
             type Pass = #by_value;
             fn to_godot(&self) -> Self::Via {

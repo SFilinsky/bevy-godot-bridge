@@ -217,7 +217,7 @@ pub(super) fn find_script(
     if let Ok(script) = class_object.clone().try_cast::<Script>() {
         return find(owner, &ClassKey::Script(script.instance_id()), singleton);
     }
-    if class_object.get_class() != "GDScriptNativeClass".into() {
+    if class_object.get_class() != "GDScriptNativeClass" {
         return Err(RegistryError(
             "Expected a GDScript or native node class reference".into(),
         ));

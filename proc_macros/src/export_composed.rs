@@ -1123,7 +1123,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
             impl Plugin for #plugin_ident {
                 fn build(&self, app: &mut App) {
-                    app.init_non_send_resource::<#exporter_accessor_impl_ident>();
+                    app.init_non_send::<#exporter_accessor_impl_ident>();
                     app.add_systems(PostUpdate, #system_ident);
                 }
             }

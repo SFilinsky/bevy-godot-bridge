@@ -421,6 +421,9 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
     });
 
     quote! {
+        // Godot generates public registration methods for properties whose check
+        // adapters only need to be visible inside this crate.
+        #[allow(private_interfaces)]
         mod #module_name {
             use super::*;
             use ::bevy::prelude::*;
@@ -659,75 +662,33 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 }
             }
 
-            #[derive(SystemParam)]
-            struct ActionIoSubsystem<'w, 's> {
-                requests: NonSendMut<'w, ApiRequestQueue>,
-                responses: NonSendMut<'w, ApiResponseQueue>,
-                seq: ResMut<'w, ActionInstanceSeq>,
-                phantom: ::std::marker::PhantomData<&'s ()>,
-            }
-
-            impl ActionIoSubsystem<'_, '_> {
-                fn extend_requests(&mut self, reqs: Vec<ApiRequest>) {
-                    self.requests.q.extend(reqs);
-                }
-
-                fn drain_requests(&mut self) -> Vec<ApiRequest> {
-                    self.requests.q.drain(..).collect()
-                }
-
-                fn push_response(&mut self, resp: ApiResponse) {
-                    self.responses.q.push_back(resp);
-                    if let Some(publication) = self.responses.publication.as_ref().and_then(Weak::upgrade) {
+            impl ApiResponseQueue {
+                fn push(&mut self, response: ApiResponse) {
+                    self.q.push_back(response);
+                    if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
                         publication.request();
                     }
-                }
-
-                fn drain_responses(&mut self) -> Vec<ApiResponse> {
-                    self.responses.q.drain(..).collect()
-                }
-
-                fn next(&mut self) -> ActionInstanceId {
-                    self.seq.next()
                 }
             }
 
             fn enqueue_requests_for_app(app: &mut Gd<BevyApp>, reqs: Vec<ApiRequest>) {
-                app.bind_mut().with_world_mut(|world: &mut World| {
-                    let mut state: ::bevy::ecs::system::SystemState<ActionIoSubsystem<'_, '_>> =
-                        ::bevy::ecs::system::SystemState::new(world);
-                    {
-                        let mut io = state.get_mut(world);
-                        io.extend_requests(reqs);
-                    }
-                    state.apply(world);
+                app.bind_mut().with_world_mut(|world| {
+                    world.non_send_mut::<ApiRequestQueue>().q.extend(reqs);
                 });
             }
 
             fn drain_responses_for_app(app: &mut Gd<BevyApp>) -> Vec<ApiResponse> {
-                let mut drained: Vec<ApiResponse> = Vec::new();
-                app.bind_mut().with_world_mut(|world: &mut World| {
-                    let mut state: ::bevy::ecs::system::SystemState<ActionIoSubsystem<'_, '_>> =
-                        ::bevy::ecs::system::SystemState::new(world);
-                    drained = {
-                        let mut io = state.get_mut(world);
-                        io.drain_responses()
-                    };
-                    state.apply(world);
+                let mut drained = Vec::new();
+                app.bind_mut().with_world_mut(|world| {
+                    drained.extend(world.non_send_mut::<ApiResponseQueue>().q.drain(..));
                 });
                 drained
             }
 
             fn next_action_instance_id_for_app(app: &mut Gd<BevyApp>) -> ActionInstanceId {
-                let mut id: ActionInstanceId = 0;
-                app.bind_mut().with_world_mut(|world: &mut World| {
-                    let mut state: ::bevy::ecs::system::SystemState<ActionIoSubsystem<'_, '_>> =
-                        ::bevy::ecs::system::SystemState::new(world);
-                    id = {
-                        let mut io = state.get_mut(world);
-                        io.next()
-                    };
-                    state.apply(world);
+                let mut id = 0;
+                app.bind_mut().with_world_mut(|world| {
+                    id = world.resource_mut::<ActionInstanceSeq>().next();
                 });
                 id
             }
@@ -1149,12 +1110,12 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 }
             }
 
-            pub fn api_drain_system<'w, 's>(
+            fn api_drain_system<'w, 's>(
                 mut manager: ResMut<Manager>,
-                mut io: ActionIoSubsystem,
+                mut requests: NonSendMut<ApiRequestQueue>,
                 mut identity: ::bevy_godot4::prelude::IdentitySubsystem<'w, 's>,
             ) {
-                for req in io.drain_requests() {
+                for req in requests.q.drain(..) {
                     match req.kind {
                         ApiRequestKind::UpdateParams(params) => {
                             let Some(action_instance_id) = req.action_instance_id else {
@@ -1334,9 +1295,9 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 }
             }
 
-            pub fn publish_out_system<'w, 's>(
+            fn publish_out_system<'w, 's>(
                 mut manager: ResMut<Manager>,
-                mut io: ActionIoSubsystem,
+                mut responses: NonSendMut<ApiResponseQueue>,
                 mut identity: ::bevy_godot4::prelude::IdentitySubsystem<'w, 's>,
             ) {
                 for response in manager.drain_out() {
@@ -1351,7 +1312,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                                 &default_payload,
                                 &mut identity,
                             );
-                            io.push_response(ApiResponse::Check(
+                            responses.push(ApiResponse::Check(
                                 action_instance_id,
                                 report_snapshot,
                                 payload_snapshot,
@@ -1362,7 +1323,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                             action_instance_id,
                             execution_id,
                         } => {
-                            io.push_response(ApiResponse::ExecuteEnqueued {
+                            responses.push(ApiResponse::ExecuteEnqueued {
                                 action_instance_id,
                                 execution_id,
                             });
@@ -1385,7 +1346,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                                     &mut identity,
                                 )
                             };
-                            io.push_response(ApiResponse::ExecuteDone {
+                            responses.push(ApiResponse::ExecuteDone {
                                 execution_id,
                                 succeeded: result.ok,
                                 report: report_snapshot,
@@ -1393,7 +1354,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                             });
                         }
                         OutResponse::DoneAck { action_instance_id } => {
-                            io.push_response(ApiResponse::DoneAck { action_instance_id });
+                            responses.push(ApiResponse::DoneAck { action_instance_id });
                         }
                     }
                 }
@@ -1575,7 +1536,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         }
                     });
                     app.bind_mut().with_world_mut(|world| {
-                        let mut queue = world.non_send_resource_mut::<ApiResponseQueue>();
+                        let mut queue = world.non_send_mut::<ApiResponseQueue>();
                         queue.publication = Some(Rc::downgrade(&publication));
                         // Responses queued before registration must not wait for another result.
                         if !queue.q.is_empty() { publication.request(); }
@@ -1743,8 +1704,8 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 fn build(&self, app: &mut App) {
                     app.init_resource::<Manager>();
                     app.init_resource::<ActionInstanceSeq>();
-                    app.insert_non_send_resource(ApiRequestQueue::default());
-                    app.insert_non_send_resource(ApiResponseQueue::default());
+                    app.insert_non_send(ApiRequestQueue::default());
+                    app.insert_non_send(ApiResponseQueue::default());
                     app.add_message::<#check_change_name>();
                     app.add_systems(FixedPreUpdate, api_drain_system.in_set(#action_set))
                         .add_systems(

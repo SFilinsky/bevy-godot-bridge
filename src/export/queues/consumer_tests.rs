@@ -106,7 +106,7 @@ fn message_export_plugin_copies_messages_into_the_shared_queue() {
 
     let queued_value_list = app
         .world_mut()
-        .non_send_resource_mut::<ExportQueue<TestNotificationSnapshot, TestNotificationTransferConfig>>()
+        .non_send_mut::<ExportQueue<TestNotificationSnapshot, TestNotificationTransferConfig>>()
         .drain()
         .map(|notification| notification.sequence)
         .collect::<Vec<_>>();
@@ -126,13 +126,13 @@ fn message_export_plugins_keep_shared_data_types_in_separate_queues() {
 
     let first_queue_values = app
         .world_mut()
-        .non_send_resource_mut::<ExportQueue<TestNotificationSnapshot, TestNotificationTransferConfig>>()
+        .non_send_mut::<ExportQueue<TestNotificationSnapshot, TestNotificationTransferConfig>>()
         .drain()
         .map(|notification| notification.sequence)
         .collect::<Vec<_>>();
     let second_queue_values = app
         .world_mut()
-        .non_send_resource_mut::<ExportQueue<
+        .non_send_mut::<ExportQueue<
             TestNotificationSnapshot,
             AlternateTestNotificationTransferConfig,
         >>()
@@ -153,7 +153,7 @@ fn event_export_plugin_copies_events_into_the_shared_queue() {
 
     let queued_value_list = app
         .world_mut()
-        .non_send_resource_mut::<ExportQueue<
+        .non_send_mut::<ExportQueue<
             TestNotificationSnapshot,
             TestImmediateNotificationTransferConfig,
         >>()
@@ -196,8 +196,11 @@ fn an_event_keeps_its_captured_identity_after_the_source_is_despawned() {
     app.world_mut().trigger(ReferencedEntityEvent(entity));
     app.world_mut().flush();
     app.world_mut().despawn(entity);
-    let values: Vec<_> = app.world_mut()
-        .non_send_resource_mut::<ExportQueue<TestNotificationSnapshot, ReferencedEntityTransferConfig>>()
-        .drain().map(|value| value.sequence).collect();
+    let values: Vec<_> = app
+        .world_mut()
+        .non_send_mut::<ExportQueue<TestNotificationSnapshot, ReferencedEntityTransferConfig>>()
+        .drain()
+        .map(|value| value.sequence)
+        .collect();
     assert_eq!(values, vec![0]);
 }

@@ -49,7 +49,7 @@ pub(crate) mod plugins {
 
     impl Plugin for SceneTreeSubsystemPlugin {
         fn build(&self, app: &mut App) {
-            app.init_non_send_resource::<SceneTreeRef>();
+            app.init_non_send::<SceneTreeRef>();
         }
     }
 }

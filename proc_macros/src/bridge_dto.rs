@@ -172,6 +172,7 @@ fn generate(options: Options, mut value: ItemStruct) -> Result<Tokens> {
     let value_trait = format_ident!("{name}TransferSnapshot");
     let dto_trait = format_ident!("{name}TransferDto");
     let convert = format_ident!("{name}GodotConvert");
+    let shape = format_ident!("{name}GodotShape");
     let from_godot = format_ident!("{name}FromGodot");
     let by_value = format_ident!("{name}ByValue");
     let error = format_ident!("{name}ConvertError");
@@ -180,7 +181,9 @@ fn generate(options: Options, mut value: ItemStruct) -> Result<Tokens> {
     Ok(quote! {
         use godot::obj::Gd as #gd;
         use godot::classes::RefCounted as #ref_counted;
-        use godot::meta::{GodotConvert as #convert, FromGodot as #from_godot, ByValue as #by_value};
+        use godot::meta::{GodotConvert as #convert, FromGodot as #from_godot};
+        use godot::meta::conv::ByValue as #by_value;
+        use godot::meta::shape::GodotShape as #shape;
         use godot::meta::error::ConvertError as #error;
         use godot::meta::ToGodot as #to_godot;
         use godot::prelude::GodotClass as #godot_class;
@@ -209,7 +212,12 @@ fn generate(options: Options, mut value: ItemStruct) -> Result<Tokens> {
                 #name { #(#field_names: #captured_values,)* }
             }
         }
-        impl #convert for #name { type Via = #gd<#dto>; }
+        impl #convert for #name {
+            type Via = #gd<#dto>;
+            fn godot_shape() -> #shape {
+                <Self::Via as #convert>::godot_shape()
+            }
+        }
         impl #to_godot for #name {
             type Pass = #by_value;
             fn to_godot(&self) -> Self::Via { self.clone().into_dto() }
