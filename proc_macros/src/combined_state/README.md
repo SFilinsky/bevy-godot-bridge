@@ -71,6 +71,14 @@ A level service can use `subscribe_id` with an entity ID instead of EntityMeta.
 Rust consumers use these same methods with a native receiver. One shared
 UpdateDispatcher per Bevy app sends updates to both receiver kinds.
 
+A view that enters the tree before its entity can call
+`prepare_subscription(host, receiver)` during setup. This resolves the
+sources and allocates the connection without subscribing to any entity.
+Call `bind_entity(entity)` once when the view receives its identity.
+Keep the returned subscription with the same lifetime rules as a direct
+subscription. If a view changes its receiver during setup, for example
+when an indicator moves to a shared layer, prepare a new connection.
+
 ## Choose which inputs may be absent
 
 Omit outputs and the mapping to forward snapshots directly:

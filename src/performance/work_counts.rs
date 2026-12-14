@@ -1,0 +1,192 @@
+//! Features name the work they do. Reports read counts for the same window as the timings.
+use bevy::prelude::Resource;
+use godot::builtin::{Array, VarDictionary};
+use godot::obj::Gd;
+use godot::prelude::{GodotClass, godot_api};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Rust,
+    Godot,
+}
+
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Godot => "godot",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WorkKey {
+    feature: String,
+    operation: String,
+    source: Source,
+}
+
+/// A named count shared by every caller that registers the same work in one app.
+#[derive(Clone)]
+pub struct WorkCounter(Arc<AtomicU64>);
+
+impl WorkCounter {
+    /// Record a batch after the work it represents is known.
+    pub fn add(&self, count: u64) {
+        self.0.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Default, Resource)]
+pub struct WorkCounts {
+    totals: Arc<Mutex<BTreeMap<WorkKey, WorkCounter>>>,
+}
+
+impl WorkCounts {
+    /// Register the count once during feature setup and keep the returned handle.
+    pub fn rust_counter(&self, feature: &str, operation: &str) -> WorkCounter {
+        self.counter(feature, operation, Source::Rust)
+    }
+
+    pub(crate) fn godot_counter(&self, feature: &str, operation: &str) -> WorkCounter {
+        self.counter(feature, operation, Source::Godot)
+    }
+
+    fn counter(&self, feature: &str, operation: &str, source: Source) -> WorkCounter {
+        let key = WorkKey {
+            feature: feature.to_owned(),
+            operation: operation.to_owned(),
+            source,
+        };
+        let mut totals = self.totals.lock().unwrap_or_else(PoisonError::into_inner);
+        totals
+            .entry(key)
+            .or_insert_with(|| WorkCounter(Arc::new(AtomicU64::new(0))))
+            .clone()
+    }
+
+    pub(crate) fn window(&self) -> WorkWindow {
+        WorkWindow {
+            counts: self.clone(),
+            start: self.snapshot(),
+        }
+    }
+
+    fn snapshot(&self) -> BTreeMap<WorkKey, u64> {
+        self.totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(key, count)| (key.clone(), count.0.load(Ordering::Relaxed)))
+            .collect()
+    }
+}
+
+pub(crate) struct WorkWindow {
+    counts: WorkCounts,
+    start: BTreeMap<WorkKey, u64>,
+}
+
+pub(crate) struct WorkRow {
+    pub feature: String,
+    pub operation: String,
+    pub source: &'static str,
+    pub count: u64,
+}
+
+impl WorkWindow {
+    pub fn rows(&self) -> Vec<WorkRow> {
+        self.counts
+            .snapshot()
+            .into_iter()
+            .map(|(key, end)| {
+                let start = self.start.get(&key).copied().unwrap_or(0);
+                WorkRow {
+                    feature: key.feature,
+                    operation: key.operation,
+                    source: key.source.label(),
+                    count: end.wrapping_sub(start),
+                }
+            })
+            .collect()
+    }
+}
+
+/// A Godot feature keeps this handle so each update only adds to the count.
+#[derive(GodotClass)]
+#[class(no_init, base = RefCounted)]
+pub(crate) struct PerformanceWorkCounter {
+    counter: WorkCounter,
+}
+
+impl PerformanceWorkCounter {
+    pub fn new(counter: WorkCounter) -> Gd<Self> {
+        Gd::from_object(Self { counter })
+    }
+}
+
+#[godot_api]
+impl PerformanceWorkCounter {
+    #[func]
+    fn add(&self, count: u64) {
+        self.counter.add(count);
+    }
+}
+
+/// An independent baseline for a report or playtest window.
+#[derive(GodotClass)]
+#[class(no_init, base = RefCounted)]
+pub(crate) struct PerformanceWorkWindow {
+    window: WorkWindow,
+}
+
+impl PerformanceWorkWindow {
+    pub fn new(window: WorkWindow) -> Gd<Self> {
+        Gd::from_object(Self { window })
+    }
+}
+
+#[godot_api]
+impl PerformanceWorkWindow {
+    #[func]
+    fn rows(&self) -> Array<VarDictionary> {
+        self.window
+            .rows()
+            .into_iter()
+            .map(|count| {
+                let mut row = VarDictionary::new();
+                row.set("feature", count.feature);
+                row.set("operation", count.operation);
+                row.set("source", count.source);
+                row.set("count", count.count);
+                row
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkCounts;
+
+    #[test]
+    fn reports_window_deltas_for_both_sides_and_counters_registered_during_capture() {
+        let counts = WorkCounts::default();
+        let rust = counts.rust_counter("health", "updates");
+        rust.add(10);
+        let window = counts.window();
+        let godot = counts.godot_counter("health", "updates");
+        counts.rust_counter("health", "updates").add(3);
+        godot.add(8);
+        let other_match = WorkCounts::default();
+        other_match.rust_counter("health", "updates").add(20);
+        let rows = window.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].source, rows[0].count), ("rust", 3));
+        assert_eq!((rows[1].source, rows[1].count), ("godot", 8));
+        assert_eq!(counts.window().rows()[0].count, 0);
+    }
+}

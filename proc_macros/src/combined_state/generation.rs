@@ -174,8 +174,9 @@ fn register_source(config: &Path, name: &Ident) -> TokenStream {
             use godot::classes::Node;
             use godot::meta::{GodotConvert, ToGodot};
             use godot::prelude::{GodotClass, godot_api};
-            use bevy_godot4::prelude::{CombinedStateConfig, EntityMeta, UpdateReceiver, UpdateSubscription,
-                read_combined_state, report_state_error, subscribe_source, subscribe_source_id};
+            use bevy_godot4::prelude::{CombinedStateConfig, EntityMeta, PreparedUpdateSubscription,
+                UpdateReceiver, UpdateSubscription, prepare_source_subscription, read_combined_state,
+                report_state_error, subscribe_source, subscribe_source_id};
             type Value = <#config as CombinedStateConfig>::Value;
             type Dto = <Value as GodotConvert>::Via;
             #[derive(GodotClass)]
@@ -199,6 +200,10 @@ fn register_source(config: &Path, name: &Ident) -> TokenStream {
                 #[func]
                 fn subscribe_id(host: Gd<Node>, id: i64, receiver: Gd<UpdateReceiver>) -> Option<Gd<UpdateSubscription>> {
                     subscribe_source_id::<#config>(host,id,receiver)
+                }
+                #[func]
+                fn prepare_subscription(host: Gd<Node>, receiver: Gd<UpdateReceiver>) -> Option<Gd<PreparedUpdateSubscription>> {
+                    prepare_source_subscription::<#config>(host,receiver)
                 }
             }
         }

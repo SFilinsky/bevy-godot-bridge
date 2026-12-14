@@ -22,6 +22,10 @@ pub struct BevyUpdateSnapshot {
     end_seconds_list: PackedFloat64Array,
     #[var]
     duration_ms_list: PackedFloat64Array,
+    #[var]
+    process_frame_list: PackedInt64Array,
+    #[var]
+    fixed_steps_list: PackedInt64Array,
 }
 
 impl BevyUpdateSnapshot {
@@ -42,7 +46,9 @@ observe! {
                 for sample in history.samples_after(after_sequence.max(0) as u64) {
                     target.sequence_list.push(sample.sequence as i64);
                     target.end_seconds_list.push(sample.end_seconds);
-                    target.duration_ms_list.push(sample.duration_ms);
+                    target.duration_ms_list.push(sample.timing.milliseconds);
+                    target.process_frame_list.push(sample.frame as i64);
+                    target.fixed_steps_list.push(i64::from(sample.timing.fixed_steps));
                 }
             }
             result
