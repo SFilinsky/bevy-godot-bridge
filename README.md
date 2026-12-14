@@ -10,6 +10,11 @@ nodes, or scene contracts, the cleaner architecture wins.
 
 It was forked from [bevy_godot4](https://github.com/jrockett6/bevy_godot4), but the concept has changed substantially.
 
+## Versions
+
+Build with Rust 1.97.1 and Bevy 0.20.1. The bridge uses godot-rust 0.5.6 with
+the Godot 4.7 interface. Run the example with Godot 4.8.
+
 ## Documentation
 
 Bridge contracts should be documented in the bridge itself: code comments, module docs, this README, or docs under

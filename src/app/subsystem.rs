@@ -104,9 +104,7 @@ impl Plugin for BevyAppHostPlugin {
             .get_main_loop()
             .expect("SceneTree is missing while installing BevyAppHostPlugin")
             .cast::<SceneTree>();
-        let root = tree
-            .get_root()
-            .expect("Root node is missing while installing BevyAppHostPlugin");
+        let root = tree.get_root();
         let host = root
             .get_node_or_null(&NodePath::from(self.host_path.as_str()))
             .expect("BevyAppHostPlugin failed to resolve host node by path");
@@ -114,7 +112,7 @@ impl Plugin for BevyAppHostPlugin {
             .get_node_or_null(&NodePath::from(self.node_host_path.as_str()))
             .expect("BevyAppHostPlugin failed to resolve node host by path");
 
-        app.insert_non_send_resource(BevyAppHostRef(host));
-        app.insert_non_send_resource(BevyAppNodeHostRef(node_host));
+        app.insert_non_send(BevyAppHostRef(host));
+        app.insert_non_send(BevyAppNodeHostRef(node_host));
     }
 }

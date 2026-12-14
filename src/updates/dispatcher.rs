@@ -216,14 +216,14 @@ impl UpdateDispatcher {
 
     /// Longest queue wait in the measured window; available in profiling builds.
     #[func]
-    fn get_max_delay_usec(&self) -> u64 {
-        self.max_delay_usec
+    fn get_max_delay_usec(&self) -> i64 {
+        i64::try_from(self.max_delay_usec).unwrap_or(i64::MAX)
     }
 
     /// Frames between publication and delivery, excluding later interpolation.
     #[func]
-    fn get_max_delay_frames(&self) -> u64 {
-        self.max_delay_frames
+    fn get_max_delay_frames(&self) -> i64 {
+        i64::try_from(self.max_delay_frames).unwrap_or(i64::MAX)
     }
 }
 

@@ -1,7 +1,8 @@
 //! One owned value crosses the bridge; a typed Godot DTO is built only on demand.
 use crate::data::config::DataTransferConfig;
 use godot::classes::RefCounted;
-use godot::meta::{ByValue, FromGodot, ToGodot};
+use godot::meta::conv::ByValue;
+use godot::meta::{FromGodot, ToGodot};
 use godot::obj::bounds::DeclUser;
 use godot::obj::{Bounds, Gd, GodotClass, NewGd};
 

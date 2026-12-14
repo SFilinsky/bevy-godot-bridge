@@ -101,9 +101,9 @@ where
 {
     fn build(&self, app: &mut App) {
         app.init_resource::<IdentityRegistry>()
-            .init_non_send_resource::<BevyAppIdAllocatorRef>()
+            .init_non_send::<BevyAppIdAllocatorRef>()
             .add_message::<C::DataType>()
-            .init_non_send_resource::<ExportQueue<C::Snapshot, C>>()
+            .init_non_send::<ExportQueue<C::Snapshot, C>>()
             .add_systems(
                 PostUpdate,
                 collect_messages::<C>.run_if(on_message::<C::DataType>),
@@ -135,8 +135,8 @@ where
 {
     fn build(&self, app: &mut App) {
         app.init_resource::<IdentityRegistry>()
-            .init_non_send_resource::<BevyAppIdAllocatorRef>()
-            .init_non_send_resource::<ExportQueue<C::Snapshot, C>>()
+            .init_non_send::<BevyAppIdAllocatorRef>()
+            .init_non_send::<ExportQueue<C::Snapshot, C>>()
             .add_observer(collect_events::<C>);
     }
 }
@@ -144,7 +144,7 @@ where
 /// Removes the next batch of owned values in arrival order.
 /// Rust readers use this directly; script readers create typed DTOs afterward.
 pub fn drain_snapshots<C: DataTransferConfig + 'static>(world: &mut World) -> Vec<C::Snapshot> {
-    let Some(mut queue) = world.get_non_send_resource_mut::<ExportQueue<C::Snapshot, C>>() else {
+    let Some(mut queue) = world.get_non_send_mut::<ExportQueue<C::Snapshot, C>>() else {
         return Vec::new();
     };
     queue.drain().collect()
@@ -296,22 +296,22 @@ mod tests {
     fn queues_belong_to_their_own_bevy_app() {
         let mut first_app = App::new();
         let mut second_app = App::new();
-        first_app.init_non_send_resource::<ExportQueue<i32>>();
-        second_app.init_non_send_resource::<ExportQueue<i32>>();
+        first_app.init_non_send::<ExportQueue<i32>>();
+        second_app.init_non_send::<ExportQueue<i32>>();
 
         first_app
             .world_mut()
-            .non_send_resource_mut::<ExportQueue<i32>>()
+            .non_send_mut::<ExportQueue<i32>>()
             .push(10);
         second_app
             .world_mut()
-            .non_send_resource_mut::<ExportQueue<i32>>()
+            .non_send_mut::<ExportQueue<i32>>()
             .push(20);
 
         assert_eq!(
             first_app
                 .world_mut()
-                .non_send_resource_mut::<ExportQueue<i32>>()
+                .non_send_mut::<ExportQueue<i32>>()
                 .drain()
                 .collect::<Vec<_>>(),
             vec![10],
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(
             second_app
                 .world_mut()
-                .non_send_resource_mut::<ExportQueue<i32>>()
+                .non_send_mut::<ExportQueue<i32>>()
                 .drain()
                 .collect::<Vec<_>>(),
             vec![20],

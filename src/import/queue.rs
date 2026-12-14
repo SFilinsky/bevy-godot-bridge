@@ -69,9 +69,9 @@ impl<C: DataTransferConfig + 'static> ImportQueue<C> {
         // Hand the captured requests to this app without converting them yet.
         let snapshot_list = take(&mut self.pending_list);
         app.bind_mut().with_world_mut(|world| {
-            world.init_non_send_resource::<PendingImports<C>>();
+            world.init_non_send::<PendingImports<C>>();
             world
-                .non_send_resource_mut::<PendingImports<C>>()
+                .non_send_mut::<PendingImports<C>>()
                 .snapshot_list
                 .extend(snapshot_list);
         });
@@ -102,7 +102,7 @@ where
 {
     fn build(&self, app: &mut App) {
         app.add_message::<C::DataType>()
-            .init_non_send_resource::<PendingImports<C>>()
+            .init_non_send::<PendingImports<C>>()
             .add_systems(FixedPreUpdate, deliver_requests::<C>);
     }
 }

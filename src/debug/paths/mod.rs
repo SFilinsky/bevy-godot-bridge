@@ -296,7 +296,7 @@ pub mod plugin {
     impl Plugin for DebugPathVisualizationPlugin {
         fn build(&self, app: &mut App) {
             app.init_resource::<DebugPathRequests>()
-                .insert_non_send_resource(PathDriver::default())
+                .insert_non_send(PathDriver::default())
                 .add_systems(FixedPreUpdate, ensure_parent)
                 .add_systems(FixedUpdate, apply_paths);
         }

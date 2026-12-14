@@ -229,7 +229,7 @@ impl INode for BenchmarkSceneDirector {
             return;
         }
         self.apply_environment_overrides();
-        if let Some(mut tree) = self.base().get_tree() {
+        if let Some(mut tree) = self.base().get_tree_or_null() {
             let callback = self.base().callable("_record_frame_interval");
             tree.connect("process_frame", &callback);
         }
@@ -263,7 +263,7 @@ impl INode for BenchmarkSceneDirector {
         }
         self.is_capture_running = false;
         self.bevy_app = None;
-        if let Some(mut tree) = self.base().get_tree() {
+        if let Some(mut tree) = self.base().get_tree_or_null() {
             let callback = self.base().callable("_record_frame_interval");
             if tree.is_connected("process_frame", &callback) {
                 tree.disconnect("process_frame", &callback);
@@ -342,7 +342,7 @@ impl BenchmarkSceneDirector {
     #[func]
     fn measure_load_step(_name: GString, work: Callable) -> Variant {
         observe! { let _step = load_span(|| _name.to_string()); }
-        work.callv(&Array::new())
+        work.callv(&Array::<Variant>::new())
     }
 
     #[func]
@@ -350,11 +350,11 @@ impl BenchmarkSceneDirector {
         observe! {
             if collecting() {
                 return measure_for_scope(self.performance_scope_id, &_name.to_string(), || {
-                    work.callv(&Array::new())
+                    work.callv(&Array::<Variant>::new())
                 });
             }
         }
-        work.callv(&Array::new())
+        work.callv(&Array::<Variant>::new())
     }
 
     #[func]
@@ -526,7 +526,7 @@ impl BenchmarkSceneDirector {
         );
 
         if self.quit_on_finish {
-            if let Some(mut tree) = self.base().get_tree() {
+            if let Some(mut tree) = self.base().get_tree_or_null() {
                 tree.quit();
             }
         }

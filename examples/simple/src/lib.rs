@@ -4,11 +4,9 @@ use bevy::{
     app::{App, Update},
     ecs::{schedule::IntoScheduleConfigs, system::Res},
     prelude::{in_state, AppExtStates, Commands, OnEnter, Query, Resource, States},
-    state::app::StatesPlugin,
 };
 use bevy_godot4::prelude::{
-    AsPhysicsSystem, ErasedGd, ErasedGdResource, GodotScene, SystemDeltaTimerSubsystem,
-    bevy_app_profiles,
+    ErasedGd, ErasedGdResource, GodotScene, SystemDeltaTimerSubsystem, bevy_app_profiles,
 };
 use godot::obj::Singleton;
 use godot::{
@@ -23,16 +21,10 @@ enum GameState {
 }
 
 fn build_app(app: &mut App) {
-    app.add_plugins(StatesPlugin)
-        .init_state::<GameState>()
+    app.init_state::<GameState>()
         .init_resource::<MyAssets>()
         .add_systems(OnEnter(GameState::Playing), spawn_sprite)
-        .add_systems(
-            Update,
-            move_sprite
-                .as_physics_system()
-                .run_if(in_state(GameState::Playing)),
-        );
+        .add_systems(Update, move_sprite.run_if(in_state(GameState::Playing)));
 }
 
 bevy_app_profiles! {

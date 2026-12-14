@@ -169,12 +169,12 @@ impl PerformanceMetrics {
 
     /// Timings observed on the requested Godot process frame. Missing keys mean unavailable.
     #[func]
-    fn get_frame_measurements(&self, process_frame: u64) -> VarDictionary {
+    fn get_frame_measurements(&self, process_frame: i64) -> VarDictionary {
         self.bevy_app
             .as_ref()
             .map(|app| {
                 app.bind()
-                    .measurements_for_frame(process_frame)
+                    .measurements_for_frame(process_frame.max(0) as u64)
                     .to_dictionary()
             })
             .unwrap_or_default()

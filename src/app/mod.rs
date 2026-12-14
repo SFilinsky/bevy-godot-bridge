@@ -5,7 +5,7 @@ use crate::updates::dispatcher::UpdateDispatcher;
 use bevy::app::App;
 use godot::{
     builtin::NodePath,
-    classes::{INode, Node},
+    classes::{Engine, INode, Node},
     obj::{Base, WithBaseField},
     prelude::{GodotClass, Inherits, godot_api},
 };
@@ -20,7 +20,6 @@ observe! {
     use crate::performance::update_history::UpdateHistory;
     use bevy::app::FixedFirst;
     use bevy::prelude::{ResMut, Resource};
-    use godot::classes::Engine;
     use std::time::Instant;
     use crate::performance::{
         requested,
@@ -398,7 +397,7 @@ impl BevyApp {
 }
 
 fn scaled_godot_time_scale() -> f64 {
-    let mut engine = godot::classes::Engine::singleton();
+    let engine = Engine::singleton();
     let time_scale = engine.get_time_scale();
     if time_scale.is_finite() && time_scale >= 0.0 {
         time_scale
@@ -475,7 +474,7 @@ impl INode for BevyApp {
                 self.base().clone().upcast(),
                 self.resolve_node_host(),
             ))
-            .insert_non_send_resource(BevyAppIdAllocatorRef::new(self.next_entity_id.clone()));
+            .insert_non_send(BevyAppIdAllocatorRef::new(self.next_entity_id.clone()));
 
         let Some(app_builder) = self.app_builder else {
             godot_error!(
