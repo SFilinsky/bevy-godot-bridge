@@ -1,24 +1,26 @@
 //! The code that collects system timings for each Bevy app.
 
+mod subscriber;
+use subscriber::TimingSubscriber;
+
 use super::measurement_gate::{collecting, enable_collection};
 observe! { use super::startup::{detail, marker, system}; }
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
+use std::{fmt::Debug, mem::take};
 use tracing::field::{Field, Visit};
-use tracing::{Id, span};
-use tracing_subscriber::layer::SubscriberExt;
+use tracing::{Id, Subscriber, span::Attributes, subscriber::set_global_default};
 use tracing_subscriber::{
     layer::{Context, Layer},
     registry::LookupSpan,
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct SpanInfo {
-    /// The recorded name, used to show and group this timing.
-    name: Option<String>,
     /// True if this span represents an individual system execution.
     is_system: bool,
     /// True when this is a part of a system already measured elsewhere.
@@ -32,8 +34,12 @@ struct KindVisitor {
     name: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SpanScopeId(AppScopeId);
+struct SystemSpan {
+    name: String,
+    info: SpanInfo,
+    started: Option<(Instant, AppScopeId)>,
+    row: Option<RowIndex>,
+}
 
 impl Visit for KindVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -42,7 +48,7 @@ impl Visit for KindVisitor {
         }
     }
 
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         if field.name() == "name" {
             self.name = Some(format!("{value:?}"));
         }
@@ -50,7 +56,7 @@ impl Visit for KindVisitor {
 }
 
 /// Timings collected for one Bevy schedule or system.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SystemMetrics {
     /// How long the most recent run took (seconds).
     pub last: f64,
@@ -68,21 +74,6 @@ pub struct SystemMetrics {
 
     /// Timestamp of the last sample update.
     pub last_seen: Option<Instant>,
-}
-
-impl Default for SystemMetrics {
-    fn default() -> Self {
-        Self {
-            last: 0.0,
-            total: 0.0,
-            max: 0.0,
-            calls: 0,
-            ewma_1s: 0.0,
-            ewma_5s: 0.0,
-            ewma_30s: 0.0,
-            last_seen: None,
-        }
-    }
 }
 
 /// Timings in a form that a UI can display.
@@ -147,12 +138,11 @@ observe! {
         let end = Instant::now();
         detail(id, name, start, end);
         let info = SpanInfo {
-            name: Some(name.to_owned()),
             is_system: true,
             is_detail: true,
             is_schedule: false,
         };
-        record_system_duration(id, name.to_owned(), info, (end - start).as_secs_f64(), end);
+        record_system_duration(id, name, info, (end - start).as_secs_f64(), end);
         result
     }
 }
@@ -162,16 +152,110 @@ pub const GLOBAL_APP_SCOPE_ID: AppScopeId = 0;
 static NEXT_APP_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 static CURRENT_APP_SCOPE_ID: AtomicU64 = AtomicU64::new(GLOBAL_APP_SCOPE_ID);
 
-/// Collected timings, grouped by Bevy app and recorded name.
-static METRICS: Lazy<DashMap<(AppScopeId, String), (SystemMetrics, SpanInfo)>> =
-    Lazy::new(DashMap::new);
-static BENCHMARK_CAPTURE_CLOCKS: Lazy<DashMap<AppScopeId, BenchmarkCaptureClock>> =
-    Lazy::new(DashMap::new);
-static BENCHMARK_CAPTURE_PHASE_BY_SCOPE: Lazy<DashMap<AppScopeId, BenchmarkPhaseKey>> =
-    Lazy::new(DashMap::new);
-static BENCHMARK_CAPTURED_SAMPLES: Lazy<
-    DashMap<(AppScopeId, BenchmarkPhaseKey, String), (SpanInfo, Vec<BenchmarkInvocationSample>)>,
-> = Lazy::new(DashMap::new);
+// A sample updates both the live display and the recording. Keep them together
+// so a worker takes one lock and borrows the labels already stored for this app.
+#[derive(Default)]
+struct AppTimings {
+    generation: Generation,
+    indices: HashMap<String, usize>,
+    metrics: Vec<TimingRow>,
+    clock: Option<BenchmarkCaptureClock>,
+    phase: Option<BenchmarkPhaseKey>,
+    phases: Vec<BenchmarkPhaseKey>,
+    phase_index: Option<usize>,
+}
+
+// The same span can run in another app or after its timing table was cleared.
+// A new table gets a new identity so a cached row never needs a string comparison.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Generation(u64);
+
+impl Default for Generation {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RowIndex {
+    generation: Generation,
+    index: usize,
+}
+
+#[derive(Default)]
+struct TimingRow {
+    name: String,
+    live: SystemMetrics,
+    kind: SpanInfo,
+    // Use the short phase index while recording. Expand the labels only for the report.
+    samples: Vec<(SpanInfo, Vec<BenchmarkInvocationSample>)>,
+}
+
+impl AppTimings {
+    fn row_index(&mut self, name: &str, previous: Option<RowIndex>) -> usize {
+        if let Some(row) = previous
+            && row.generation == self.generation
+        {
+            return row.index;
+        }
+        if let Some(&index) = self.indices.get(name) {
+            return index;
+        }
+        let index = self.metrics.len();
+        self.metrics.push(TimingRow {
+            name: name.to_owned(),
+            ..Default::default()
+        });
+        self.indices.insert(name.to_owned(), index);
+        index
+    }
+
+    fn set_phase(&mut self, phase: Option<BenchmarkPhaseKey>) {
+        self.phase = phase;
+        self.phase_index = None;
+    }
+
+    fn set_gameplay(&mut self, name: Option<String>) {
+        if self.phase.is_none() && name.is_none() {
+            return;
+        }
+        self.phase
+            .get_or_insert_with(BenchmarkPhaseKey::unassigned)
+            .gameplay_phase_name = name;
+        self.phase_index = None;
+    }
+
+    fn reset_capture(&mut self) {
+        self.set_phase(None);
+        self.phases.clear();
+        for row in &mut self.metrics {
+            row.samples.clear();
+        }
+    }
+
+    fn current_phase(&mut self) -> usize {
+        if let Some(index) = self.phase_index {
+            return index;
+        }
+        let label = self
+            .phase
+            .clone()
+            .unwrap_or_else(BenchmarkPhaseKey::unassigned);
+        let index = self
+            .phases
+            .iter()
+            .position(|p| *p == label)
+            .unwrap_or_else(|| {
+                self.phases.push(label);
+                self.phases.len() - 1
+            });
+        self.phase_index = Some(index);
+        index
+    }
+}
+
+static TIMINGS: Lazy<DashMap<AppScopeId, AppTimings>> = Lazy::new(DashMap::new);
 
 const UNASSIGNED_BENCHMARK_PHASE_NAME: &str = "Unassigned";
 
@@ -188,9 +272,8 @@ pub fn record_system_duration_for_current_scope(name: &str, duration: Duration) 
     let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
     record_system_duration(
         scope_id,
-        name.to_string(),
+        name,
         SpanInfo {
-            name: Some(name.to_string()),
             is_system: true,
             is_detail: false,
             is_schedule: false,
@@ -212,9 +295,8 @@ pub fn record_detail_duration_for_current_scope(name: &str, duration: Duration) 
     let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
     record_system_duration(
         scope_id,
-        name.to_string(),
+        name,
         SpanInfo {
-            name: Some(name.to_string()),
             is_system: true,
             is_detail: true,
             is_schedule: false,
@@ -280,22 +362,7 @@ pub fn allocate_app_scope_id() -> AppScopeId {
 /// Call this when the app's world is dropped. If the same Godot node later
 /// creates a new world, its performance view starts with only the new run.
 pub fn clear_metrics_for_scope(scope_id: AppScopeId) {
-    let key_list: Vec<(AppScopeId, String)> = METRICS
-        .iter()
-        .filter_map(|entry| {
-            if entry.key().0 == scope_id {
-                Some(entry.key().clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    for key in key_list {
-        METRICS.remove(&key);
-    }
-    BENCHMARK_CAPTURE_CLOCKS.remove(&scope_id);
-    clear_benchmark_samples_for_scope(scope_id);
+    TIMINGS.remove(&scope_id);
 }
 
 /// Restores the previously active global timing group when dropped.
@@ -318,15 +385,13 @@ pub fn enter_app_scope(scope_id: AppScopeId) -> AppScopeGuard {
 
 /// Removes older samples and starts recording a benchmark for one Bevy app.
 pub fn begin_benchmark_capture_for_scope(scope_id: AppScopeId, time_scale: f64) {
-    clear_benchmark_samples_for_scope(scope_id);
-    BENCHMARK_CAPTURE_CLOCKS.insert(
-        scope_id,
-        BenchmarkCaptureClock {
-            last_at: Instant::now(),
-            elapsed_seconds: 0.0,
-            time_scale: sanitized_benchmark_time_scale(time_scale),
-        },
-    );
+    let mut app = TIMINGS.entry(scope_id).or_default();
+    app.reset_capture();
+    app.clock = Some(BenchmarkCaptureClock {
+        last_at: Instant::now(),
+        elapsed_seconds: 0.0,
+        time_scale: BenchmarkCaptureClock::scale(time_scale),
+    });
 }
 
 /// Labels new benchmark samples with the current bridge step.
@@ -345,10 +410,10 @@ pub fn set_benchmark_capture_phase_for_scope(scope_id: AppScopeId, phase_name: i
     if !collecting() {
         return;
     }
-    BENCHMARK_CAPTURE_PHASE_BY_SCOPE.insert(
-        scope_id,
-        BenchmarkPhaseKey::from_lifecycle_phase_name(phase_name),
-    );
+    let mut app = TIMINGS.entry(scope_id).or_default();
+    app.set_phase(Some(BenchmarkPhaseKey::from_lifecycle_phase_name(
+        phase_name,
+    )));
 }
 
 /// Labels new benchmark samples with the current game step.
@@ -365,16 +430,8 @@ pub fn set_benchmark_capture_gameplay_phase_for_scope(
     scope_id: AppScopeId,
     phase_name: impl Into<String>,
 ) {
-    let phase_name = phase_name.into();
-    BENCHMARK_CAPTURE_PHASE_BY_SCOPE
-        .entry(scope_id)
-        .and_modify(|phase_key| {
-            phase_key.gameplay_phase_name = Some(phase_name.clone());
-        })
-        .or_insert_with(|| BenchmarkPhaseKey {
-            lifecycle_phase_name: UNASSIGNED_BENCHMARK_PHASE_NAME.to_string(),
-            gameplay_phase_name: Some(phase_name),
-        });
+    let mut app = TIMINGS.entry(scope_id).or_default();
+    app.set_gameplay(Some(phase_name.into()));
 }
 
 /// Removes the game-step label from new benchmark samples.
@@ -388,22 +445,22 @@ pub fn clear_benchmark_capture_gameplay_phase_for_current_scope() {
 
 /// Removes the game-step label from new samples for one Bevy app.
 pub fn clear_benchmark_capture_gameplay_phase_for_scope(scope_id: AppScopeId) {
-    let Some(mut phase_key) = BENCHMARK_CAPTURE_PHASE_BY_SCOPE.get_mut(&scope_id) else {
-        return;
-    };
-
-    phase_key.gameplay_phase_name = None;
+    if let Some(mut app) = TIMINGS.get_mut(&scope_id) {
+        app.set_gameplay(None);
+    }
 }
 
 /// Changes the elapsed-time scale used while recording one Bevy app.
 pub fn set_benchmark_capture_time_scale_for_scope(scope_id: AppScopeId, time_scale: f64) {
-    let Some(mut clock) = BENCHMARK_CAPTURE_CLOCKS.get_mut(&scope_id) else {
+    let Some(mut app) = TIMINGS.get_mut(&scope_id) else {
         return;
     };
-
+    let Some(clock) = &mut app.clock else {
+        return;
+    };
     let now = Instant::now();
-    advance_benchmark_capture_clock(&mut clock, now);
-    clock.time_scale = sanitized_benchmark_time_scale(time_scale);
+    clock.advance(now);
+    clock.time_scale = BenchmarkCaptureClock::scale(time_scale);
 }
 
 /// Returns the labels currently used for one Bevy app's benchmark samples.
@@ -415,76 +472,53 @@ pub(crate) fn with_benchmark_capture_phase_key<T>(
     scope_id: AppScopeId,
     read: impl FnOnce(&BenchmarkPhaseKey) -> T,
 ) -> Option<T> {
-    BENCHMARK_CAPTURE_PHASE_BY_SCOPE
-        .get(&scope_id)
-        .map(|phase| read(phase.value()))
+    let app = TIMINGS.get(&scope_id)?;
+    app.phase.as_ref().map(read)
 }
 
 /// Returns and clears all benchmark samples for one Bevy app.
 pub fn drain_benchmark_capture_for_scope(scope_id: AppScopeId) -> Vec<BenchmarkSystemSamples> {
-    BENCHMARK_CAPTURE_CLOCKS.remove(&scope_id);
-    BENCHMARK_CAPTURE_PHASE_BY_SCOPE.remove(&scope_id);
-
-    let key_list: Vec<(AppScopeId, BenchmarkPhaseKey, String)> = BENCHMARK_CAPTURED_SAMPLES
-        .iter()
-        .filter_map(|entry| {
-            if entry.key().0 == scope_id {
-                Some(entry.key().clone())
-            } else {
-                None
+    let Some(mut app) = TIMINGS.get_mut(&scope_id) else {
+        return Vec::new();
+    };
+    app.clock = None;
+    app.set_phase(None);
+    let phases = take(&mut app.phases);
+    let mut rows = Vec::new();
+    for row in &mut app.metrics {
+        for (phase_key, (info, sample_list)) in phases.iter().zip(row.samples.drain(..)) {
+            if sample_list.is_empty() {
+                continue;
             }
-        })
-        .collect();
-
-    key_list
-        .into_iter()
-        .filter_map(|key| {
-            BENCHMARK_CAPTURED_SAMPLES.remove(&key).map(
-                |((_, phase_key, name), (info, sample_list))| BenchmarkSystemSamples {
-                    phase_key,
-                    name,
-                    is_system: info.is_system,
-                    is_detail: info.is_detail,
-                    sample_list,
-                },
-            )
-        })
-        .collect()
-}
-
-fn clear_benchmark_samples_for_scope(scope_id: AppScopeId) {
-    let key_list: Vec<(AppScopeId, BenchmarkPhaseKey, String)> = BENCHMARK_CAPTURED_SAMPLES
-        .iter()
-        .filter_map(|entry| {
-            if entry.key().0 == scope_id {
-                Some(entry.key().clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    for key in key_list {
-        BENCHMARK_CAPTURED_SAMPLES.remove(&key);
+            rows.push(BenchmarkSystemSamples {
+                phase_key: phase_key.clone(),
+                name: row.name.clone(),
+                is_system: info.is_system,
+                is_detail: info.is_detail,
+                sample_list,
+            });
+        }
     }
-    BENCHMARK_CAPTURE_PHASE_BY_SCOPE.remove(&scope_id);
+    rows
 }
 
-fn advance_benchmark_capture_clock(clock: &mut BenchmarkCaptureClock, now: Instant) -> f64 {
-    let delta_seconds = now
-        .checked_duration_since(clock.last_at)
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or_default();
-    clock.elapsed_seconds += delta_seconds * clock.time_scale;
-    clock.last_at = now;
-    clock.elapsed_seconds
-}
+impl BenchmarkCaptureClock {
+    fn advance(&mut self, now: Instant) -> f64 {
+        let delta_seconds = now
+            .checked_duration_since(self.last_at)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or_default();
+        self.elapsed_seconds += delta_seconds * self.time_scale;
+        self.last_at = now;
+        self.elapsed_seconds
+    }
 
-fn sanitized_benchmark_time_scale(time_scale: f64) -> f64 {
-    if time_scale.is_finite() && time_scale > 0.0 {
-        time_scale
-    } else {
-        1.0
+    fn scale(time_scale: f64) -> f64 {
+        if time_scale.is_finite() && time_scale > 0.0 {
+            time_scale
+        } else {
+            1.0
+        }
     }
 }
 
@@ -497,8 +531,10 @@ pub fn init_performance_tracing() {
         return;
     }
     static INSTALLED: Lazy<()> = Lazy::new(|| {
-        let subscriber = tracing_subscriber::registry().with(SystemPerformanceLayer);
-        if let Err(err) = tracing::subscriber::set_global_default(subscriber) {
+        // Reject unrelated spans before Bevy builds their fields, including a formatted
+        // system name for every condition check. Other subscribers can still use our public layer.
+        let subscriber = TimingSubscriber::default();
+        if let Err(err) = set_global_default(subscriber) {
             eprintln!(
                 "Failed to install performance tracing layer: {err}. \
                  This usually means a global tracing subscriber was already set \
@@ -522,15 +558,14 @@ pub fn get_grouped_metrics_for_scope(
     let mut schedules: Vec<SystemMetricsEntry> = Vec::new();
     let mut systems: Vec<SystemMetricsEntry> = Vec::new();
 
-    for kv in METRICS.iter() {
-        if kv.key().0 != scope_id {
-            continue;
-        }
-
-        let (m, info) = kv.value();
-
+    let Some(app) = TIMINGS.get(&scope_id) else {
+        return (schedules, systems);
+    };
+    for row in &app.metrics {
+        let m = &row.live;
+        let info = &row.kind;
         let e = SystemMetricsEntry {
-            name: kv.key().1.clone(),
+            name: row.name.clone(),
             last: m.last,
             avg: if m.calls > 0 {
                 m.total / m.calls as f64
@@ -657,18 +692,35 @@ impl SystemPerformanceLayer {
 
 fn record_system_duration(
     scope_id: AppScopeId,
-    key: String,
+    key: &str,
     info: SpanInfo,
     elapsed: f64,
     now: Instant,
 ) {
-    let mut entry = METRICS
-        .entry((scope_id, key.clone()))
-        .or_insert_with(|| (SystemMetrics::default(), info.clone()));
+    record_sample(scope_id, key, info, elapsed, now, None);
+}
 
-    entry.value_mut().1 = info.clone();
-    let metrics = &mut entry.value_mut().0;
-
+fn record_sample(
+    scope_id: AppScopeId,
+    key: &str,
+    info: SpanInfo,
+    elapsed: f64,
+    now: Instant,
+    previous: Option<RowIndex>,
+) -> RowIndex {
+    let mut app = TIMINGS
+        .get_mut(&scope_id)
+        .unwrap_or_else(|| TIMINGS.entry(scope_id).or_default());
+    let recording = if let Some(clock) = &mut app.clock {
+        let at_seconds = clock.advance(now);
+        Some((app.current_phase(), at_seconds))
+    } else {
+        None
+    };
+    let index = app.row_index(key, previous);
+    let row = &mut app.metrics[index];
+    row.kind = info;
+    let metrics = &mut row.live;
     metrics.last = elapsed;
     metrics.total += elapsed;
     metrics.calls += 1;
@@ -676,76 +728,42 @@ fn record_system_duration(
 
     SystemPerformanceLayer::update_ewmas(metrics, elapsed, now);
 
-    if let Some(mut capture_clock) = BENCHMARK_CAPTURE_CLOCKS.get_mut(&scope_id) {
-        let at_seconds = advance_benchmark_capture_clock(&mut capture_clock, now);
-        let phase_key = BENCHMARK_CAPTURE_PHASE_BY_SCOPE
-            .get(&scope_id)
-            .map(|phase| phase.value().clone())
-            .unwrap_or_else(BenchmarkPhaseKey::unassigned);
-        let mut captured_entry = BENCHMARK_CAPTURED_SAMPLES
-            .entry((scope_id, phase_key, key.clone()))
-            .or_insert_with(|| (info.clone(), Vec::new()));
-        captured_entry.value_mut().0 = info;
-        captured_entry
-            .value_mut()
-            .1
-            .push(BenchmarkInvocationSample {
-                at_seconds,
-                duration_seconds: elapsed,
-            });
+    if let Some((index, at_seconds)) = recording {
+        if row.samples.len() <= index {
+            row.samples.resize_with(index + 1, Default::default);
+        }
+        let (kind, list) = &mut row.samples[index];
+        *kind = info;
+        list.push(BenchmarkInvocationSample {
+            at_seconds,
+            duration_seconds: elapsed,
+        });
+    }
+    RowIndex {
+        generation: app.generation,
+        index,
     }
 }
 
 impl<S> Layer<S> for SystemPerformanceLayer
 where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else {
             return;
         };
 
-        let meta_name = span.metadata().name();
-        let is_system = meta_name == "system";
-        let is_schedule = meta_name == "schedule";
-
-        // Ignore everything except system/schedule spans.
-        if !is_system && !is_schedule {
-            return;
+        if let Some(timer) = classify(attrs) {
+            span.extensions_mut().insert(timer);
         }
-
-        // Capture the `name` field for actual system/schedule label.
-        let mut visitor = KindVisitor::default();
-        attrs.record(&mut visitor);
-
-        let Some(name) = visitor.name else {
-            return;
-        };
-
-        // Filter out internal “scheduler systems” early.
-        if is_system && Self::is_internal_schedule_facilitator_system(&name) {
-            return;
-        }
-
-        span.extensions_mut().insert(SpanInfo {
-            name: Some(name),
-            is_system,
-            is_detail: false,
-            is_schedule,
-        });
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.span(id) {
-            // Only time spans that we classified (system/schedule)
-            if span.extensions().get::<SpanInfo>().is_none() {
-                return;
-            }
-
-            let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
-            let mut ext = span.extensions_mut();
-            ext.insert(Instant::now());
-            ext.insert(SpanScopeId(scope_id));
+        if let Some(span) = ctx.span(id)
+            && let Some(timer) = span.extensions_mut().get_mut::<SystemSpan>()
+        {
+            timer.started = Some((Instant::now(), CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed)));
         }
     }
 
@@ -753,30 +771,54 @@ where
         let Some(span) = ctx.span(id) else {
             return;
         };
-
-        // Read SpanInfo first (avoid extensions lock issues).
-        let Some(info) = span.extensions().get::<SpanInfo>().cloned() else {
+        let mut ext = span.extensions_mut();
+        let Some(timer) = ext.get_mut::<SystemSpan>() else {
             return;
         };
-        let Some(key) = info.name.clone() else {
+        let Some((start, scope_id)) = timer.started.take() else {
             return;
         };
-
-        // Then compute elapsed.
-        let (elapsed, now, scope_id) = {
-            let mut ext = span.extensions_mut();
-            let Some(start) = ext.remove::<Instant>() else {
-                return;
-            };
-            let scope_id = ext
-                .remove::<SpanScopeId>()
-                .map(|scope| scope.0)
-                .unwrap_or(GLOBAL_APP_SCOPE_ID);
-            let now = Instant::now();
-            observe! { system(scope_id, &key, start, now, info.is_system); }
-            ((now - start).as_secs_f64(), now, scope_id)
-        };
-
-        record_system_duration(scope_id, key, info, elapsed, now);
+        timer.finish(start, scope_id, Instant::now());
     }
 }
+
+impl SystemSpan {
+    fn finish(&mut self, start: Instant, scope_id: AppScopeId, now: Instant) {
+        observe! { system(scope_id, &self.name, start, now, self.info.is_system); }
+        self.row = Some(record_sample(
+            scope_id,
+            &self.name,
+            self.info,
+            (now - start).as_secs_f64(),
+            now,
+            self.row,
+        ));
+    }
+}
+
+fn classify(attrs: &Attributes<'_>) -> Option<SystemSpan> {
+    let is_system = attrs.metadata().name() == "system";
+    let is_schedule = attrs.metadata().name() == "schedule";
+    if !is_system && !is_schedule {
+        return None;
+    }
+    let mut visitor = KindVisitor::default();
+    attrs.record(&mut visitor);
+    let name = visitor.name?;
+    if is_system && SystemPerformanceLayer::is_internal_schedule_facilitator_system(&name) {
+        return None;
+    }
+    Some(SystemSpan {
+        name,
+        info: SpanInfo {
+            is_system,
+            is_schedule,
+            is_detail: false,
+        },
+        started: None,
+        row: None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

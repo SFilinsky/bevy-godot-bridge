@@ -130,6 +130,40 @@ impl PreparedUpdateSubscription {
     }
 }
 
+/// One conversion per value, shared by every script listener in delivery order.
+#[derive(Default)]
+pub(super) struct CallbackArguments {
+    values: Option<Array<Variant>>,
+    ready: bool,
+}
+
+impl CallbackArguments {
+    pub(super) fn deliver<T: ExportValue>(
+        &mut self,
+        owner: &Gd<Node>,
+        bindings: &[Binding<T>],
+        value: &T,
+    ) -> bool {
+        self.ready = false;
+        for binding in bindings {
+            if !owner.is_instance_valid() || !owner.is_inside_tree() {
+                return false;
+            }
+            binding.send(value, self);
+        }
+        true
+    }
+
+    fn for_value<T: ExportValue>(&mut self, value: &T) -> &Array<Variant> {
+        let values = self.values.get_or_insert_with(Array::new);
+        if !self.ready {
+            value.write_arguments(values);
+            self.ready = true;
+        }
+        values
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Binding<T: ExportValue> {
     owner: Gd<Node>,
@@ -168,23 +202,14 @@ impl<T: ExportValue> Binding<T> {
         ))
     }
 
-    pub(crate) fn send(
-        &self,
-        value: &T,
-        arguments: &mut Array<Variant>,
-        arguments_ready: &mut bool,
-    ) {
+    fn send(&self, value: &T, arguments: &mut CallbackArguments) {
         // Earlier receivers may have removed a scene or cancelled this connection.
         if !self.is_active() {
             return;
         }
         match &self.consumer {
             Receiver::Callback(callback) => {
-                if !*arguments_ready {
-                    value.write_arguments(arguments);
-                    *arguments_ready = true;
-                }
-                callback.callv(arguments);
+                callback.callv(arguments.for_value(value));
             }
             Receiver::Native(receive) => receive(value.clone().into_fields()),
         }
@@ -208,6 +233,7 @@ pub struct ExportValueBatch<T: ExportValue> {
     changed_list: Rc<RefCell<PendingValues>>,
     binding_map: RefCell<HashMap<i64, Vec<Binding<T>>>>,
     value_list: RefCell<Vec<(i64, T)>>,
+    callbacks: RefCell<Vec<Binding<T>>>,
     seen_set: RefCell<HashSet<i64>>,
     read: Box<dyn Fn(i64) -> Option<T>>,
 }
@@ -227,6 +253,7 @@ impl<T: ExportValue> ExportValueBatch<T> {
             changed_list,
             binding_map: RefCell::new(HashMap::new()),
             value_list: RefCell::new(Vec::new()),
+            callbacks: RefCell::default(),
             seen_set: RefCell::new(HashSet::new()),
             read: Box::new(read),
         }
@@ -298,8 +325,12 @@ impl<T: ExportValue> ExportValueBatch<T> {
 
 pub(crate) trait ValueDelivery {
     fn pending(&self) -> bool;
-    fn pending_since(&self) -> Option<(u64, u64)>;
-    fn subscriber_count(&self, entity_id: i64) -> usize;
+    fn pending_since(&self) -> Option<(u64, u64)> {
+        None
+    }
+    fn subscriber_count(&self, _: i64) -> usize {
+        0
+    }
     fn deliver(&self, delivery_owner: &Gd<Node>);
 }
 
@@ -331,13 +362,14 @@ impl<T: ExportValue> ValueDelivery for ExportValueBatch<T> {
             pending.since = None;
             take(&mut pending.ids)
         };
-        let mut value_list = take(&mut *self.value_list.borrow_mut());
+        let mut value_list = self.value_list.take();
         {
             let mut seen_set = self.seen_set.borrow_mut();
             let mut binding_map = self.binding_map.borrow_mut();
             // Dropping a callback may cancel another listener. Leave those
             // cancellations in the queue for the next delivery.
-            let cancelled = self.cancelled.take();
+            let mut cancelled = self.cancelled.take();
+            let single = cancelled.len() + changed_list.len() == 1;
             let mut prune = |id| {
                 let Some(list) = binding_map.get_mut(&id) else {
                     return false;
@@ -350,27 +382,31 @@ impl<T: ExportValue> ValueDelivery for ExportValueBatch<T> {
                 true
             };
             for entity_id in changed_list.drain(..) {
-                if seen_set.insert(entity_id) && prune(entity_id) {
-                    if let Some(value) = (self.read)(entity_id) {
-                        value_list.push((entity_id, value));
-                    }
+                if (single || seen_set.insert(entity_id))
+                    && prune(entity_id)
+                    && let Some(value) = (self.read)(entity_id)
+                {
+                    value_list.push((entity_id, value));
                 }
             }
             // Cancellation alone must never publish an unchanged value.
-            for id in cancelled {
-                if seen_set.insert(id) {
+            for id in cancelled.drain(..) {
+                if single || seen_set.insert(id) {
                     prune(id);
                 }
             }
             seen_set.clear();
+            if self.cancelled.borrow().is_empty() {
+                self.cancelled.replace(cancelled);
+            }
         }
         observe! {
             record_detail_duration_for_current_scope(&format!("Godot values: read {}", T::NAME), read_started.elapsed());
             let apply_started = Instant::now();
         }
         // Copy only the callbacks for one entity. Cancellation flags remain live.
-        let mut callback_list = Vec::new();
-        let mut argument_list = Array::new();
+        let mut callback_list = self.callbacks.take();
+        let mut argument_list = CallbackArguments::default();
         for (entity_id, value) in value_list.drain(..) {
             if !delivery_owner.is_instance_valid() || !delivery_owner.is_inside_tree() {
                 break;
@@ -382,20 +418,20 @@ impl<T: ExportValue> ValueDelivery for ExportValueBatch<T> {
                     callback_list.extend_from_slice(binding_list);
                 }
             }
-            // Convert once only if at least one live Godot callback needs arguments.
-            let mut arguments_ready = false;
-            for binding in callback_list.drain(..) {
-                if !delivery_owner.is_instance_valid() || !delivery_owner.is_inside_tree() {
-                    break;
-                }
-                binding.send(&value, &mut argument_list, &mut arguments_ready);
+            let live = argument_list.deliver(delivery_owner, &callback_list, &value);
+            callback_list.clear();
+            if !live {
+                break;
             }
         }
-
+        self.callbacks.replace(callback_list);
         // Registration during callbacks may have added initial values for next frame.
-        changed_list.extend(self.changed_list.borrow_mut().ids.drain(..));
-        self.changed_list.borrow_mut().ids = changed_list;
-        *self.value_list.borrow_mut() = value_list;
+        let mut pending = self.changed_list.borrow_mut();
+        if pending.ids.is_empty() {
+            pending.ids = changed_list;
+        }
+        drop(pending);
+        self.value_list.replace(value_list);
         observe! {
             record_detail_duration_for_current_scope(&format!("Godot values: apply {}", T::NAME), apply_started.elapsed());
         }
@@ -432,23 +468,18 @@ impl ValueBatchRegistry {
         batch
     }
 
+    fn live(&self) -> impl Iterator<Item = Rc<dyn ValueDelivery>> + '_ {
+        self.delivery_list.iter().filter_map(Weak::upgrade)
+    }
+
     pub(crate) fn pending(&self) -> bool {
-        self.delivery_list
-            .iter()
-            .filter_map(Weak::upgrade)
-            .any(|batch| batch.pending())
+        self.live().any(|batch| batch.pending())
     }
     pub(crate) fn pending_since(&self) -> Option<(u64, u64)> {
-        self.delivery_list
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter_map(|batch| batch.pending_since())
-            .min()
+        self.live().filter_map(|batch| batch.pending_since()).min()
     }
     pub(crate) fn subscriber_count(&self, entity_id: i64) -> usize {
-        self.delivery_list
-            .iter()
-            .filter_map(Weak::upgrade)
+        self.live()
             .map(|batch| batch.subscriber_count(entity_id))
             .sum()
     }
@@ -458,9 +489,6 @@ impl ValueBatchRegistry {
     }
     pub(crate) fn deliveries(&mut self) -> Vec<Rc<dyn ValueDelivery>> {
         self.delivery_list.retain(|entry| entry.strong_count() > 0);
-        self.delivery_list
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
+        self.live().collect()
     }
 }
