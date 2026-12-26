@@ -1,11 +1,11 @@
 //! Keep every event or action result, then deliver it through the shared connections.
-use crate::updates::subscriptions::{Binding, ExportValue, UpdateSubscription, ValueDelivery};
-use godot::builtin::Array;
+use crate::updates::subscriptions::{
+    Binding, CallbackArguments, ExportValue, UpdateSubscription, ValueDelivery,
+};
 use godot::classes::Node;
 use godot::obj::Gd;
 use godot_apis::updates::UpdateReceiver;
 use std::cell::{Cell, RefCell};
-use std::mem::take;
 use std::rc::Rc;
 observe! {
     use std::time::Instant;
@@ -61,32 +61,29 @@ impl<T: ExportValue> ValueDelivery for OccurrenceStream<T> {
     fn pending(&self) -> bool {
         self.cleanup_pending.get() || !self.pending.borrow().is_empty()
     }
-    fn pending_since(&self) -> Option<(u64, u64)> {
-        None
-    }
-    fn subscriber_count(&self, _: i64) -> usize {
-        0
-    }
 
     fn deliver(&self, owner: &Gd<Node>) {
         observe! { let started = Instant::now(); }
         // Freeze this batch before callbacks; newly queued work waits for the next pass.
-        let value_list = take(&mut *self.pending.borrow_mut());
+        let mut value_list = self.pending.take();
         self.cleanup_pending.set(false);
         let binding_list = {
             let mut bindings = self.binding_list.borrow_mut();
             bindings.retain(Binding::is_active);
-            bindings.clone()
-        };
-        let mut arguments = Array::new();
-        'values: for value in value_list {
-            let mut arguments_ready = false;
-            for binding in &binding_list {
-                if !owner.is_instance_valid() || !owner.is_inside_tree() {
-                    break 'values;
-                }
-                binding.send(&value, &mut arguments, &mut arguments_ready);
+            if value_list.is_empty() {
+                Vec::new()
+            } else {
+                bindings.clone()
             }
+        };
+        let mut arguments = CallbackArguments::default();
+        for value in value_list.drain(..) {
+            if !arguments.deliver(owner, &binding_list, &value) {
+                break;
+            }
+        }
+        if self.pending.borrow().is_empty() {
+            self.pending.replace(value_list);
         }
         observe! {
             record_detail_duration_for_current_scope(&format!("Godot occurrences: deliver {}", T::NAME), started.elapsed());
