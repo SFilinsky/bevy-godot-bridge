@@ -51,12 +51,22 @@ pub trait ExportValue: UpdatePayload {
     const NAME: &'static str;
 }
 
+// Events have a single list of listeners. Values have one list per entity.
+// A prepared view has no list to clean up until it receives an entity.
+#[derive(Default)]
+enum Cleanup {
+    #[default]
+    Detached,
+    Stream(Rc<Cell<bool>>),
+    Entity(Rc<RefCell<Vec<i64>>>, i64),
+}
+
 /// Cancel this view's subscription when its authored owner leaves the tree.
 #[derive(GodotClass)]
 #[class(base=RefCounted)]
 pub struct UpdateSubscription {
     active: Rc<Cell<bool>>,
-    cleanup_pending: Rc<Cell<bool>>,
+    cleanup: Cleanup,
     keep_alive: Option<Rc<dyn Any>>,
     base: Base<RefCounted>,
 }
@@ -66,7 +76,7 @@ impl IRefCounted for UpdateSubscription {
     fn init(base: Base<RefCounted>) -> Self {
         Self {
             active: Rc::new(Cell::new(true)),
-            cleanup_pending: Rc::new(Cell::new(false)),
+            cleanup: Cleanup::Detached,
             keep_alive: None,
             base,
         }
@@ -78,13 +88,20 @@ impl UpdateSubscription {
     /// Safe to call repeatedly, including from another callback in this batch.
     #[func]
     pub fn cancel(&self) {
-        self.active.set(false);
-        self.cleanup_pending.set(true);
+        if !self.active.replace(false) {
+            return;
+        }
+        match &self.cleanup {
+            Cleanup::Detached => {}
+            Cleanup::Stream(pending) => pending.set(true),
+            Cleanup::Entity(queue, id) => queue.borrow_mut().push(*id),
+        }
     }
 }
 
 impl UpdateSubscription {
-    pub(crate) fn retain_source(&mut self, source: Rc<dyn Any>) {
+    pub(crate) fn retain_source(&mut self, source: Rc<dyn Any>, pending: Rc<Cell<bool>>) {
+        self.cleanup = Cleanup::Stream(pending);
         self.keep_alive = Some(source);
     }
 }
@@ -129,7 +146,6 @@ impl<T: ExportValue> Binding<T> {
         owner: Gd<Node>,
         entity: Option<Gd<EntityMeta>>,
         receiver: Gd<UpdateReceiver>,
-        cleanup_pending: Rc<Cell<bool>>,
     ) -> Option<(Self, Gd<UpdateSubscription>)> {
         // Validate destination types before retaining any subscription state.
         let consumer = match receiver.bind().resolve::<T>() {
@@ -139,8 +155,7 @@ impl<T: ExportValue> Binding<T> {
                 return None;
             }
         };
-        let mut subscription = UpdateSubscription::new_gd();
-        subscription.bind_mut().cleanup_pending = cleanup_pending;
+        let subscription = UpdateSubscription::new_gd();
         let active = subscription.bind().active.clone();
         Some((
             Self {
@@ -189,7 +204,7 @@ impl<T: ExportValue> Binding<T> {
 
 /// One reader and compact pending-value buffer per feature in one Bevy app.
 pub struct ExportValueBatch<T: ExportValue> {
-    cleanup_pending: Rc<Cell<bool>>,
+    cancelled: Rc<RefCell<Vec<i64>>>,
     changed_list: Rc<RefCell<PendingValues>>,
     binding_map: RefCell<HashMap<i64, Vec<Binding<T>>>>,
     value_list: RefCell<Vec<(i64, T)>>,
@@ -208,7 +223,7 @@ impl<T: ExportValue> ExportValueBatch<T> {
             source.clone().bind_mut().watch_native(&changed_list);
         }
         Self {
-            cleanup_pending: Rc::new(Cell::new(false)),
+            cancelled: Rc::default(),
             changed_list,
             binding_map: RefCell::new(HashMap::new()),
             value_list: RefCell::new(Vec::new()),
@@ -236,9 +251,8 @@ impl<T: ExportValue> ExportValueBatch<T> {
         entity: Option<Gd<EntityMeta>>,
         receiver: Gd<UpdateReceiver>,
     ) -> Option<Gd<UpdateSubscription>> {
-        let (binding, subscription) =
-            Binding::subscribe(owner, entity, receiver, self.cleanup_pending.clone())?;
-        self.insert_binding(entity_id, binding);
+        let (binding, mut subscription) = Binding::subscribe(owner, entity, receiver)?;
+        self.insert_binding(entity_id, binding, &mut subscription);
         Some(subscription)
     }
 
@@ -247,8 +261,7 @@ impl<T: ExportValue> ExportValueBatch<T> {
         owner: Gd<Node>,
         receiver: Gd<UpdateReceiver>,
     ) -> Option<Gd<PreparedUpdateSubscription>> {
-        let (mut binding, subscription) =
-            Binding::subscribe(owner, None, receiver, self.cleanup_pending.clone())?;
+        let (mut binding, mut subscription) = Binding::subscribe(owner, None, receiver)?;
         let batch = self.clone();
         let mut prepared = PreparedUpdateSubscription::new_gd();
         prepared.bind_mut().attach = Some(Box::new(move |entity| {
@@ -257,13 +270,19 @@ impl<T: ExportValue> ExportValueBatch<T> {
             if !binding.is_active() || !batch.reads_entity(id) {
                 return None;
             }
-            batch.insert_binding(id, binding);
+            batch.insert_binding(id, binding, &mut subscription);
             Some(subscription)
         }));
         Some(prepared)
     }
 
-    fn insert_binding(&self, entity_id: i64, binding: Binding<T>) {
+    fn insert_binding(
+        &self,
+        entity_id: i64,
+        binding: Binding<T>,
+        subscription: &mut Gd<UpdateSubscription>,
+    ) {
+        subscription.bind_mut().cleanup = Cleanup::Entity(self.cancelled.clone(), entity_id);
         self.binding_map
             .borrow_mut()
             .entry(entity_id)
@@ -286,7 +305,7 @@ pub(crate) trait ValueDelivery {
 
 impl<T: ExportValue> ValueDelivery for ExportValueBatch<T> {
     fn pending(&self) -> bool {
-        self.cleanup_pending.get() || !self.changed_list.borrow().ids.is_empty()
+        !self.cancelled.borrow().is_empty() || !self.changed_list.borrow().ids.is_empty()
     }
 
     fn pending_since(&self) -> Option<(u64, u64)> {
@@ -314,18 +333,33 @@ impl<T: ExportValue> ValueDelivery for ExportValueBatch<T> {
         };
         let mut value_list = take(&mut *self.value_list.borrow_mut());
         {
-            self.cleanup_pending.set(false);
             let mut seen_set = self.seen_set.borrow_mut();
             let mut binding_map = self.binding_map.borrow_mut();
-            binding_map.retain(|_, binding_list| {
-                binding_list.retain(Binding::is_active);
-                !binding_list.is_empty()
-            });
+            // Dropping a callback may cancel another listener. Leave those
+            // cancellations in the queue for the next delivery.
+            let cancelled = self.cancelled.take();
+            let mut prune = |id| {
+                let Some(list) = binding_map.get_mut(&id) else {
+                    return false;
+                };
+                list.retain(Binding::is_active);
+                if list.is_empty() {
+                    binding_map.remove(&id);
+                    return false;
+                }
+                true
+            };
             for entity_id in changed_list.drain(..) {
-                if seen_set.insert(entity_id) && binding_map.contains_key(&entity_id) {
+                if seen_set.insert(entity_id) && prune(entity_id) {
                     if let Some(value) = (self.read)(entity_id) {
                         value_list.push((entity_id, value));
                     }
+                }
+            }
+            // Cancellation alone must never publish an unchanged value.
+            for id in cancelled {
+                if seen_set.insert(id) {
+                    prune(id);
                 }
             }
             seen_set.clear();
@@ -344,12 +378,8 @@ impl<T: ExportValue> ValueDelivery for ExportValueBatch<T> {
             {
                 let binding_map = self.binding_map.borrow();
                 if let Some(binding_list) = binding_map.get(&entity_id) {
-                    callback_list.extend(
-                        binding_list
-                            .iter()
-                            .filter(|binding| binding.is_active())
-                            .cloned(),
-                    );
+                    // send checks each listener immediately before calling it.
+                    callback_list.extend_from_slice(binding_list);
                 }
             }
             // Convert once only if at least one live Godot callback needs arguments.

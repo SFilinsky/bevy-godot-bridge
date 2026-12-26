@@ -39,10 +39,11 @@ impl<T: ExportValue> OccurrenceStream<T> {
         owner: Gd<Node>,
         receiver: Gd<UpdateReceiver>,
     ) -> Option<Gd<UpdateSubscription>> {
-        let (binding, mut subscription) =
-            Binding::subscribe(owner, None, receiver, self.cleanup_pending.clone())?;
+        let (binding, mut subscription) = Binding::subscribe(owner, None, receiver)?;
         // A queued completion survives release of its action instance until delivery.
-        subscription.bind_mut().retain_source(self.clone());
+        subscription
+            .bind_mut()
+            .retain_source(self.clone(), self.cleanup_pending.clone());
         self.binding_list.borrow_mut().push(binding);
         Some(subscription)
     }
