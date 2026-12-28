@@ -51,26 +51,31 @@ pub struct RootScripts {
 }
 
 impl RootScripts {
-    /// Resolves the unique root-scripts node for the scene containing `host`.
-    fn resolve_as_parent(start: &Gd<Node>) -> Result<Gd<RootScripts>, RootScriptsLookupError> {
-        let mut current: Option<Gd<Node>> = Some(start.clone());
-
+    // A container in the parent chain wins even above a nested scene. Keep
+    // the nearest scene as a fallback so we only walk the chain once.
+    fn find(host: &Gd<Node>) -> Result<Gd<RootScripts>, RootScriptsLookupError> {
+        let mut current = Some(host.clone());
+        let mut nearest = None;
         while let Some(node) = current {
-            if let Ok(root_scripts) = node.clone().try_cast::<RootScripts>() {
-                return Ok(root_scripts);
+            let node = match node.try_cast::<RootScripts>() {
+                Ok(scripts) => return Ok(scripts),
+                Err(node) => node,
+            };
+            if nearest.is_none() {
+                nearest = node.clone().try_cast::<SceneRoot>().ok();
             }
             current = node.get_parent();
         }
+        let scene_root = nearest.ok_or(RootScriptsLookupError::MissingSceneRoot)?;
 
-        Err(RootScriptsLookupError::MissingInParentChain)
-    }
+        let count = scene_root.get_child_count();
+        if let Some(id) = scene_root.bind().cached_scripts(count)
+            && let Ok(scripts) = Gd::<RootScripts>::try_from_instance_id(id)
+        {
+            return Ok(scripts);
+        }
 
-    fn resolve_via_scene_root(host: &Gd<Node>) -> Result<Gd<RootScripts>, RootScriptsLookupError> {
-        let Some(scene_root) = SceneRoot::resolve_as_parent(host) else {
-            return Err(RootScriptsLookupError::MissingSceneRoot);
-        };
-
-        let mut nodes = collect_children::<RootScripts>(scene_root.upcast::<Node>(), false);
+        let mut nodes = collect_children::<RootScripts>(scene_root.clone().upcast::<Node>(), false);
 
         if nodes.is_empty() {
             return Err(RootScriptsLookupError::MissingUnderSceneRoot);
@@ -80,7 +85,9 @@ impl RootScripts {
             return Err(RootScriptsLookupError::MultipleUnderSceneRoot);
         }
 
-        Ok(nodes.remove(0))
+        let scripts = nodes.remove(0);
+        scene_root.bind().remember_scripts(count, scripts.instance_id());
+        Ok(scripts)
     }
 
     pub fn resolve<T>(host: &Gd<T>) -> Result<Gd<RootScripts>, RootScriptsLookupError>
@@ -89,10 +96,7 @@ impl RootScripts {
     {
         let host_node: Gd<Node> = host.clone().upcast();
 
-        let result = match Self::resolve_as_parent(&host_node) {
-            Ok(root_scripts) => Ok(root_scripts),
-            Err(_) => Self::resolve_via_scene_root(&host_node),
-        };
+        let result = Self::find(&host_node);
 
         if let Err(err) = &result {
             let host_path = if host_node.is_inside_tree() {

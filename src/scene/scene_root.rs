@@ -5,6 +5,7 @@ use crate::prelude::{BevyApp, InitializationCoordinator};
 use godot::classes::notify::NodeNotification;
 use godot::obj::InstanceId;
 use godot::prelude::*;
+use std::cell::Cell;
 use std::collections::HashMap;
 observe! {
     use crate::performance::requested;
@@ -17,11 +18,23 @@ observe! {
 pub struct SceneRoot {
     pub(super) entering_services: Option<Vec<InstanceId>>,
     pub(super) entering_children: Option<HashMap<InstanceId, i32>>,
+    // A cached child belongs to this level only. Its instance ID does not keep it alive.
+    root_scripts: Cell<Option<(i32, InstanceId)>>,
     #[base]
     base: Base<Node>,
 }
 
 impl SceneRoot {
+    /// Remember only successful lookups. A child can enter before Godot
+    /// sends the change notification, so check the child count as well.
+    pub(super) fn cached_scripts(&self, count: i32) -> Option<InstanceId> {
+        self.root_scripts.get().filter(|(n, _)| *n == count).map(|(_, id)| id)
+    }
+
+    pub(super) fn remember_scripts(&self, count: i32, id: InstanceId) {
+        self.root_scripts.set(Some((count, id)));
+    }
+
     /// Walks parent nodes to find the nearest authored `SceneRoot`.
     pub fn resolve_as_parent(host: &Gd<Node>) -> Option<Gd<SceneRoot>> {
         let mut current: Option<Gd<Node>> = Some(host.clone());
@@ -73,6 +86,7 @@ impl SceneRoot {
 impl INode for SceneRoot {
     fn on_notification(&mut self, what: NodeNotification) {
         match what {
+            NodeNotification::CHILD_ORDER_CHANGED => self.root_scripts.set(None),
             NodeNotification::ENTER_TREE => {
                 observe! {
                     if requested() {

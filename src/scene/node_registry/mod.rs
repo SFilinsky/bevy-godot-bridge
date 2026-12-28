@@ -5,3 +5,4 @@ mod api;
 mod storage;
 
 pub use api::{NodeRegistry, RegistryError};
+pub(crate) use storage::revision;

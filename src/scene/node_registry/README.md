@@ -73,6 +73,31 @@ Returned arrays are snapshots. Use existing feature signals when a collection
 changes; this API does not introduce registry-wide change signals. Release
 subscriptions and replace cached references when their providers change.
 
+### Reusing store references during export
+
+For example, one moving soldier can make the bridge look up fifteen stores.
+Generated exporters remember those references inside their Bevy app. Each
+changed batch checks the app registry's identity and revision once. Registering
+a new provider or withdrawing one changes the revision, including when a
+withdrawn node stays alive. During scene setup, use normal discovery until
+the children are ready. Each batch still reads the current values and releases
+all borrows before Godot receives updates.
+
+### Check a lookup before reusing it
+
+A level can replace its script container with another while the old node is
+still alive. A valid node and an unchanged child count can both be misleading.
+Keep the last successful lookup on its level. Clear it when children change
+and check the count during entry, before Godot sends the change notification.
+Always check ancestors first so a script inside a detached container can
+still find that container.
+
+Run the [service lookup fixture](../../app/scene_service_lookup_test.gd)
+with the game's authored app scene. It replaces a child before mounting,
+moves it between live levels and checks that a nested level stays independent.
+For a store, also withdraw the old registration without freeing the node,
+then send a change and check which provider receives it.
+
 ## Implementation boundaries
 
 The registry is ordinary runtime infrastructure, not a measurement feature.

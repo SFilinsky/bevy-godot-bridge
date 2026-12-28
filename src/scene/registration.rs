@@ -1,10 +1,10 @@
 //! Preserve early bridge startup while normal lookups use NodeRegistry.
-use super::node_registry::NodeRegistry;
+use super::node_registry::{NodeRegistry, revision};
 use super::scene_root::SceneRoot;
 use godot::builtin::Callable;
 use godot::classes::Node;
 use godot::global::godot_error;
-use godot::obj::{Base, Gd, GodotClass, Inherits};
+use godot::obj::{Base, Gd, GodotClass, Inherits, InstanceId};
 
 pub(crate) fn register_level_service_on_entry(base: &Base<Node>) {
     register_on_entry(base, true);
@@ -57,10 +57,19 @@ pub(crate) fn discover<T: GodotClass + Inherits<Node>>(
         .collect()
 }
 
+// Only reuse a complete set. While children enter, use ordinary discovery.
+pub(crate) fn store_revision(app: &Gd<Node>) -> Option<(InstanceId, u64)> {
+    registry_ready(app).then(|| revision(app)).flatten()
+}
+
+fn registry_ready(app: &Gd<Node>) -> bool {
+    app.is_inside_tree() && app.is_node_ready() && !has_pending_children(app)
+}
+
 /// Generated stores are direct children of their app. During construction, later siblings
 /// may already have a parent but not yet be in Godot's live index.
 pub fn child_services<T: GodotClass + Inherits<Node>>(app: Gd<Node>) -> Vec<Gd<T>> {
-    if app.is_inside_tree() && app.is_node_ready() && !has_pending_children(&app) {
+    if registry_ready(&app) {
         return match NodeRegistry::find_owned_singleton::<T>(&app) {
             Ok(node) => node.into_iter().collect(),
             Err(error) => {

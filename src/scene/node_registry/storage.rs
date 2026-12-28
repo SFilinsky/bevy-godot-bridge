@@ -59,6 +59,13 @@ fn index(owner: &Gd<Node>) -> Option<Gd<NodeRegistry>> {
     owner.get_meta(INDEX).try_to::<Gd<NodeRegistry>>().ok()
 }
 
+// A remount replaces the registry even if the same app node returns.
+pub(crate) fn revision(owner: &Gd<Node>) -> Option<(InstanceId, u64)> {
+    let registry = index(owner)?;
+    let value = registry.bind().revision;
+    Some((registry.instance_id(), value))
+}
+
 fn ensure_index(owner: &Gd<Node>) -> Gd<NodeRegistry> {
     if let Some(registry) = index(owner) {
         return registry;
@@ -117,6 +124,7 @@ pub(super) fn register(
     });
     bucket.singleton = singleton;
     bucket.id_list.push(id);
+    state.revision += 1;
     drop(state);
 
     // Remember each owner so manual removal and tree exit use exactly the same cleanup.
@@ -159,6 +167,7 @@ pub(super) fn unregister(node: &Gd<Node>) {
         };
         if let Some(mut registry) = index(&owner) {
             let mut state = registry.bind_mut();
+            state.revision += 1;
             let previous_count = state.bucket_map.len();
             state.bucket_map.retain(|_, bucket| {
                 bucket.id_list.retain(|id| *id != node.instance_id());

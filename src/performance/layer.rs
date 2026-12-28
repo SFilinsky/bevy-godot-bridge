@@ -266,21 +266,7 @@ const UNASSIGNED_BENCHMARK_PHASE_NAME: &str = "Unassigned";
 /// your code, add one combined result here, and avoid making the measurement
 /// noticeably change the work being measured.
 pub fn record_system_duration_for_current_scope(name: &str, duration: Duration) {
-    if !collecting() {
-        return;
-    }
-    let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
-    record_system_duration(
-        scope_id,
-        name,
-        SpanInfo {
-            is_system: true,
-            is_detail: false,
-            is_schedule: false,
-        },
-        duration.as_secs_f64(),
-        Instant::now(),
-    );
+    record_duration(name, duration, false);
 }
 
 /// Adds a timing detail that is already included in a surrounding system.
@@ -289,6 +275,10 @@ pub fn record_system_duration_for_current_scope(name: &str, duration: Duration) 
 /// measured work total. Use it for work already timed by a surrounding Bevy
 /// system or Godot delivery call. Independent work uses the system recorder.
 pub fn record_detail_duration_for_current_scope(name: &str, duration: Duration) {
+    record_duration(name, duration, true);
+}
+
+fn record_duration(name: &str, duration: Duration, is_detail: bool) {
     if !collecting() {
         return;
     }
@@ -298,7 +288,7 @@ pub fn record_detail_duration_for_current_scope(name: &str, duration: Duration) 
         name,
         SpanInfo {
             is_system: true,
-            is_detail: true,
+            is_detail,
             is_schedule: false,
         },
         duration.as_secs_f64(),
@@ -595,6 +585,18 @@ pub fn get_grouped_metrics_for_scope(
     (schedules, systems)
 }
 
+impl SpanInfo {
+    // These tags cross the Godot boundary. Unclassified rows still have a
+    // slot so that adding a classification later cannot shift other names.
+    fn counter_tag(self) -> u8 {
+        match (self.is_system, self.is_schedule) {
+            (true, _) => 1,
+            (_, true) => 2,
+            _ => 0,
+        }
+    }
+}
+
 /// A complete counter sample for the match recorder. Row names are append-only
 /// within a table. Copy new names only, and release the lock before calling Godot.
 #[derive(Default)]
@@ -624,9 +626,7 @@ pub(super) fn sample_counters(scope: AppScopeId, generation: u64, known: usize) 
     sample.new_names.extend(app.metrics[first..].iter().map(|row| row.name.clone()));
     for row in &app.metrics {
         let m = &row.live;
-        // Match the UI's system and schedule filters. Keep indices stable even
-        // for an unclassified span, which the reader will skip.
-        sample.kinds.push(if row.kind.is_system { 1 } else if row.kind.is_schedule { 2 } else { 0 });
+        sample.kinds.push(row.kind.counter_tag());
         sample.calls.push(m.calls.min(i64::MAX as u64) as i64);
         sample.total_ms.push(m.total * 1000.0);
         sample.recent_ms[0].push(m.ewma_1s * 1000.0);

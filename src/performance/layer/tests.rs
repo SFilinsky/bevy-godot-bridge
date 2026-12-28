@@ -186,3 +186,41 @@ fn counter_samples_keep_their_own_totals_and_reset_names_with_the_table() {
     assert_eq!(restarted.calls, [1]);
     clear_metrics_for_scope(scope);
 }
+
+#[test]
+fn existing_names_keep_their_slot_when_the_classification_changes() {
+    let scope = allocate_app_scope_id();
+    record(scope, 0.125);
+    let first = sample_counters(scope, 0, 0);
+    record_system_duration(
+        scope,
+        "move",
+        SpanInfo {
+            is_schedule: true,
+            ..Default::default()
+        },
+        0.25,
+        Instant::now(),
+    );
+    let next = sample_counters(scope, first.generation, 1);
+    assert!(next.new_names.is_empty());
+    assert_eq!(next.kinds, [2]);
+    assert_eq!(next.calls, [2]);
+    assert_eq!(first.kinds, [1]);
+    clear_metrics_for_scope(scope);
+}
+
+#[test]
+fn readers_switching_apps_replace_names_even_for_equal_table_sizes() {
+    let left = allocate_app_scope_id();
+    let right = allocate_app_scope_id();
+    record(left, 1.0);
+    record(right, 0.5);
+    let first = sample_counters(left, 0, 0);
+    let second = sample_counters(right, first.generation, 1);
+    assert_ne!(first.generation, second.generation);
+    assert_eq!(second.new_names, ["move"]);
+    assert_eq!(second.total_ms, [500.0]);
+    clear_metrics_for_scope(left);
+    clear_metrics_for_scope(right);
+}

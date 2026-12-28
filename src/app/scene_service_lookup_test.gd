@@ -67,7 +67,19 @@ func _run() -> void:
 
 	# Detached scenes already have all their authored children.
 	var ok := BevyApp.resolve_or_null(consumer) == consumer.expected
+	ok = ok and _check_root_scripts(outer, nested, consumer)
 	root.add_child(outer)
+	# Resolve again while both levels are live. Moving the same node must
+	# make it disappear from its old level even while the node stays valid.
+	var scripts := RootScripts.resolve_or_null(consumer)
+	var temporary := SceneRoot.new()
+	root.add_child(temporary)
+	scripts.reparent(temporary)
+	ok = ok and RootScripts.resolve_or_null(temporary) == scripts
+	var current := RootScripts.new()
+	outer.add_child(current)
+	ok = ok and RootScripts.resolve_or_null(consumer) == current
+	temporary.free()
 	ok = ok and consumer.found_during_entry and BevyApp.resolve_or_null(nested) == nested_app
 	# Warm typed lookup must see removal and later re-registration of its class.
 	NodeRegistry.unregister(consumer.expected)
@@ -102,3 +114,24 @@ func _run() -> void:
 		return
 	print("Scoped service lookup passed")
 	quit()
+
+
+func _check_root_scripts(outer: SceneRoot, nested: SceneRoot, consumer: Node) -> bool:
+	var original := RootScripts.new()
+	var other := RootScripts.new()
+	outer.add_child(original)
+	nested.add_child(other)
+	var ok := RootScripts.resolve_or_null(consumer) == original
+	ok = ok and RootScripts.resolve_or_null(nested) == other
+
+	# Keep the old scripts alive and restore the same child count. A stale
+	# lookup would still find a valid node, but it would belong to another level.
+	outer.remove_child(original)
+	var replacement := RootScripts.new()
+	outer.add_child(replacement)
+	ok = ok and RootScripts.resolve_or_null(consumer) == replacement
+	var child := Node.new()
+	original.add_child(child)
+	ok = ok and RootScripts.resolve_or_null(child) == original
+	original.free()
+	return ok
