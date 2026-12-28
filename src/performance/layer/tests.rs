@@ -3,7 +3,7 @@ use super::{
     AppScopeId, SpanInfo, allocate_app_scope_id, begin_benchmark_capture_for_scope,
     benchmark_capture_phase_key_for_scope, clear_benchmark_capture_gameplay_phase_for_scope,
     clear_metrics_for_scope, drain_benchmark_capture_for_scope, enter_app_scope,
-    get_sorted_metrics_for_scope, record_sample, record_system_duration,
+    get_sorted_metrics_for_scope, record_sample, record_system_duration, sample_counters,
     set_benchmark_capture_gameplay_phase_for_scope,
 };
 use std::thread::spawn;
@@ -151,5 +151,38 @@ fn cloned_nested_and_reused_spans_keep_all_samples() {
             .unwrap()
             .is_system
     );
+    clear_metrics_for_scope(scope);
+}
+
+#[test]
+fn counter_samples_keep_their_own_totals_and_reset_names_with_the_table() {
+    let scope = allocate_app_scope_id();
+    record(scope, 0.125);
+    let first = sample_counters(scope, 0, 0);
+    assert_eq!(first.new_names, ["move"]);
+    assert_eq!(first.kinds, [1]);
+    assert_eq!(first.recent_ms[0], [125.0]);
+
+    record(scope, 0.25);
+    record_system_duration(
+        scope,
+        "update",
+        SpanInfo { is_schedule: true, ..Default::default() },
+        0.5,
+        Instant::now(),
+    );
+    let next = sample_counters(scope, first.generation, 1);
+    assert_eq!(next.new_names, ["update"]);
+    assert_eq!(next.kinds, [1, 2]);
+    assert_eq!(next.calls, [2, 1]);
+    assert_eq!(next.total_ms, [375.0, 500.0]);
+    assert_eq!(first.total_ms, [125.0]);
+
+    clear_metrics_for_scope(scope);
+    assert!(sample_counters(scope, next.generation, 2).calls.is_empty());
+    record(scope, 1.0);
+    let restarted = sample_counters(scope, next.generation, 2);
+    assert_eq!(restarted.new_names, ["move"]);
+    assert_eq!(restarted.calls, [1]);
     clear_metrics_for_scope(scope);
 }
