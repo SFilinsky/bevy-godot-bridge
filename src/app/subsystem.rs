@@ -1,10 +1,11 @@
+use crate::scene::registration::store_revision;
 use bevy::app::{App, Plugin};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::NonSend;
 use godot::{
     builtin::NodePath,
     classes::{Engine, Node, SceneTree},
-    obj::{NewAlloc, Singleton},
+    obj::{InstanceId, NewAlloc, Singleton},
     prelude::{Gd, GodotClass, Inherits},
 };
 use std::marker::PhantomData;
@@ -32,6 +33,12 @@ impl BevyAppSubsystem<'_, '_> {
     /// Returns the `BevyApp` Godot host node.
     pub fn host_node(&self) -> Gd<Node> {
         self.host.0.clone()
+    }
+
+    /// Generated exporters reuse store handles until the app's registrations change.
+    #[doc(hidden)]
+    pub(crate) fn store_revision(&self) -> Option<(InstanceId, u64)> {
+        store_revision(&self.host.0)
     }
 
     /// Returns the Godot parent for nodes made by Bevy.

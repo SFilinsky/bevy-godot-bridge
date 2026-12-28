@@ -10,7 +10,7 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use std::collections::HashSet;
 use syn::{
-    Ident, LitStr, Path, Result, Token, Type, bracketed,
+    Error, GenericArgument, Ident, LitStr, Path, PathArguments, Result, Token, Type, bracketed,
     parse::{Parse, ParseStream},
     parse_macro_input,
 };
@@ -32,7 +32,6 @@ struct Spec {
     plugin_ident: Ident,
     system_ident: Ident,
     exporter_accessor_ident: Ident,
-    exporter_accessor_impl_ident: Ident,
     required: Vec<ComponentSpec>,
     optional: Vec<ComponentSpec>,
     all: Vec<ComponentSpec>,
@@ -55,19 +54,11 @@ impl Parse for Spec {
                     let list;
                     bracketed!(list in input);
 
-                    let mut out: Vec<Type> = Vec::new();
-                    while !list.is_empty() {
-                        out.push(list.parse::<Type>()?);
-                        if list.peek(Token![,]) {
-                            list.parse::<Token![,]>()?;
-                        } else {
-                            break;
-                        }
-                    }
-                    items = Some(out);
+                    let configs = list.parse_terminated(Type::parse, Token![,])?;
+                    items = Some(configs.into_iter().collect());
                 }
                 other => {
-                    return Err(syn::Error::new(
+                    return Err(Error::new(
                         key.span(),
                         format!("unknown key `{other}`; expected `name`, `tag`, `components`"),
                     ));
@@ -80,14 +71,14 @@ impl Parse for Spec {
         }
 
         let name_lit = name_lit
-            .ok_or_else(|| syn::Error::new(Span::call_site(), "missing `name: \"...\"`"))?;
+            .ok_or_else(|| Error::new(Span::call_site(), "missing `name: \"...\"`"))?;
         let tag =
-            tag.ok_or_else(|| syn::Error::new(Span::call_site(), "missing `tag: SomeTag`"))?;
+            tag.ok_or_else(|| Error::new(Span::call_site(), "missing `tag: SomeTag`"))?;
         let items = items
-            .ok_or_else(|| syn::Error::new(Span::call_site(), "missing `components: [ ... ]`"))?;
+            .ok_or_else(|| Error::new(Span::call_site(), "missing `components: [ ... ]`"))?;
 
         if items.is_empty() {
-            return Err(syn::Error::new(
+            return Err(Error::new(
                 Span::call_site(),
                 "`components` must contain at least one transfer config",
             ));
@@ -103,7 +94,6 @@ impl Parse for Spec {
         let plugin_ident = format_ident!("{}EntityExportPlugin", name_camel);
         let system_ident = format_ident!("export_{}_entity_changes", name_snake);
         let exporter_accessor_ident = format_ident!("{}ExporterAccessor", name_camel);
-        let exporter_accessor_impl_ident = format_ident!("{}ExporterAccessorImpl", name_camel);
 
         let mut required: Vec<ComponentSpec> = Vec::new();
         let mut optional: Vec<ComponentSpec> = Vec::new();
@@ -111,13 +101,14 @@ impl Parse for Spec {
         let mut seen_fields: HashSet<String> = HashSet::new();
 
         for item in items {
-            let is_optional = is_option_type(&item);
-            let cfg_ty = strip_option(&item);
+            let inner = optional_config(&item);
+            let is_optional = inner.is_some();
+            let cfg_ty = inner.cloned().unwrap_or(item);
             let field_ident = feature_field_ident_from_cfg(&cfg_ty);
 
             let field_key = field_ident.to_string();
             if !seen_fields.insert(field_key.clone()) {
-                return Err(syn::Error::new(
+                return Err(Error::new(
                     field_ident.span(),
                     format!("duplicate component field name `{field_key}` in `components`"),
                 ));
@@ -154,7 +145,6 @@ impl Parse for Spec {
             plugin_ident,
             system_ident,
             exporter_accessor_ident,
-            exporter_accessor_impl_ident,
             required,
             optional,
             all,
@@ -162,52 +152,23 @@ impl Parse for Spec {
     }
 }
 
-fn is_option_type(ty: &Type) -> bool {
-    if let Type::Path(tp) = ty {
-        if let Some(seg) = tp.path.segments.last() {
-            return seg.ident == "Option";
-        }
+fn optional_config(ty: &Type) -> Option<&Type> {
+    if let Type::Path(path) = ty
+        && let Some(segment) = path.path.segments.last()
+        && segment.ident == "Option"
+        && let PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(GenericArgument::Type(inner)) = args.args.first()
+    {
+        return Some(inner);
     }
-
-    false
-}
-
-fn strip_option(ty: &Type) -> Type {
-    if let Type::Path(tp) = ty {
-        if let Some(seg) = tp.path.segments.last() {
-            if seg.ident == "Option" {
-                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
-                    if let Some(syn::GenericArgument::Type(inner)) = ab.args.first() {
-                        return inner.clone();
-                    }
-                }
-            }
-        }
-    }
-
-    ty.clone()
+    None
 }
 
 fn feature_field_ident_from_cfg(cfg_ty: &Type) -> Ident {
     let raw = quote!(#cfg_ty).to_string();
-
-    let base = raw
-        .trim()
-        .split("::")
-        .last()
-        .unwrap_or(raw.trim())
-        .to_string();
-
-    let base = base
-        .strip_suffix("TransferConfig")
-        .unwrap_or(&base)
-        .to_string();
-
-    let base = base
-        .strip_suffix("ExportConfig")
-        .unwrap_or(&base)
-        .to_string();
-
+    let name = raw.rsplit("::").next().unwrap_or(&raw).trim();
+    let base = name.strip_suffix("TransferConfig").unwrap_or(name);
+    let base = base.strip_suffix("ExportConfig").unwrap_or(base);
     format_ident!("{}", base.to_snake_case())
 }
 
@@ -221,58 +182,28 @@ pub fn expand(input: TokenStream) -> TokenStream {
     let plugin_ident = &spec.plugin_ident;
     let system_ident = &spec.system_ident;
     let exporter_accessor_ident = &spec.exporter_accessor_ident;
-    let exporter_accessor_impl_ident = &spec.exporter_accessor_impl_ident;
     let optional_removed_readers_ident = format_ident!("{}OptionalRemovedReaders", exporter_ident);
 
-    let req_cfg_tys: Vec<Type> = spec.required.iter().map(|c| c.cfg_ty.clone()).collect();
-    let opt_cfg_tys: Vec<Type> = spec.optional.iter().map(|c| c.cfg_ty.clone()).collect();
-    let all_cfg_tys: Vec<Type> = spec.all.iter().map(|c| c.cfg_ty.clone()).collect();
+    let req_cfg_tys = spec.required.iter().map(|c| &c.cfg_ty);
+    let opt_cfg_tys: Vec<_> = spec.optional.iter().map(|c| &c.cfg_ty).collect();
+    let all_cfg_tys: Vec<_> = spec.all.iter().map(|c| &c.cfg_ty).collect();
+    let req_bindings = spec.required.iter().map(|c| &c.binding_ident);
+    let opt_bindings = spec.optional.iter().map(|c| &c.binding_ident);
+    let state_alias_idents: Vec<_> = spec.all.iter().map(|c| &c.state_alias_ident).collect();
+    let store_fields: Vec<_> = spec.all.iter().map(|c| &c.state_store_var_ident).collect();
+    let bindings: Vec<_> = spec.all.iter().map(|c| &c.state_store_bind_ident).collect();
 
-    let req_bindings: Vec<Ident> = spec
-        .required
-        .iter()
-        .map(|c| c.binding_ident.clone())
-        .collect();
-    let opt_bindings: Vec<Ident> = spec
-        .optional
-        .iter()
-        .map(|c| c.binding_ident.clone())
-        .collect();
+    // Required fields filter the snapshot. An absent optional field must
+    // still reach the exporter so it can clear the previous value.
+    let snapshot_types = quote! {
+        #( Ref<<#req_cfg_tys as DataTransferConfig>::DataType>, )*
+        #( Option<Ref<<#opt_cfg_tys as DataTransferConfig>::DataType>>, )*
+    };
 
-    let state_alias_idents: Vec<Ident> = spec
-        .all
-        .iter()
-        .map(|c| c.state_alias_ident.clone())
-        .collect();
-    let req_data_types: Vec<TokenStream2> = req_cfg_tys
-        .iter()
-        .map(|cfg| quote! { <#cfg as DataTransferConfig>::DataType })
-        .collect();
-    let opt_data_types: Vec<TokenStream2> = opt_cfg_tys
-        .iter()
-        .map(|cfg| quote! { <#cfg as DataTransferConfig>::DataType })
-        .collect();
-
-    let snapshot_types: Vec<TokenStream2> = req_data_types
-        .iter()
-        .map(|ty| quote! { Ref<#ty> })
-        .chain(opt_data_types.iter().map(|ty| quote! { Option<Ref<#ty>> }))
-        .collect();
-
-    let changed_terms: Vec<TokenStream2> = spec
-        .all
-        .iter()
-        .map(|component| {
-            let cfg = &component.cfg_ty;
-            quote! { Changed<<#cfg as DataTransferConfig>::DataType> }
-        })
-        .collect();
-
-    let updated_filter = if changed_terms.len() == 1 {
-        let only = &changed_terms[0];
-        quote! { (With::<#tag_ty>, #only) }
+    let updated_filter = if let [cfg] = all_cfg_tys.as_slice() {
+        quote! { (With::<#tag_ty>, Changed<<#cfg as DataTransferConfig>::DataType>) }
     } else {
-        quote! { (With::<#tag_ty>, Or<( #( #changed_terms ),* )>) }
+        quote! { (With::<#tag_ty>, Or<( #( Changed<<#all_cfg_tys as DataTransferConfig>::DataType> ),* )>) }
     };
 
     let opt_removed_reader_idents: Vec<Ident> = spec
@@ -281,16 +212,15 @@ pub fn expand(input: TokenStream) -> TokenStream {
         .map(|component| format_ident!("{}_removed", component.binding_ident))
         .collect();
 
-    let any_opt_removed_expr = if opt_removed_reader_idents.is_empty() {
-        quote! { false }
-    } else {
-        quote! { false #( || !optional_removed_readers.#opt_removed_reader_idents.is_empty() )* }
+    let any_opt_removed_expr = quote! {
+        false #( || !optional_removed_readers.#opt_removed_reader_idents.is_empty() )*
     };
 
     let optional_removed_readers_definition = if opt_removed_reader_idents.is_empty() {
         quote! {}
     } else {
         quote! {
+            use bevy::ecs::system::SystemParam;
             #[derive(SystemParam)]
             struct #optional_removed_readers_ident<'w, 's> {
                 #( #opt_removed_reader_idents: RemovedComponents<'w, 's, <#opt_cfg_tys as DataTransferConfig>::DataType>, )*
@@ -357,61 +287,6 @@ pub fn expand(input: TokenStream) -> TokenStream {
         })
         .collect();
 
-    let state_store_resolve_blocks: Vec<TokenStream2> = spec
-        .all
-        .iter()
-        .map(|component| {
-            let state_store = &component.state_store_var_ident;
-            let state_alias = &component.state_alias_ident;
-
-            quote! {
-                let mut #state_store = measure_export(ExportStage::Resolve, || #state_alias::resolve(state_store_owner.clone())).unwrap_or_else(|| {
-                    panic!(
-                        "{} failed to resolve {} singleton store before export tick",
-                        stringify!(#exporter_ident),
-                        stringify!(#state_alias)
-                    )
-                });
-            }
-        })
-        .collect();
-
-    let state_store_entity_bind_blocks: Vec<TokenStream2> = spec
-        .all
-        .iter()
-        .map(|component| {
-            let state_store = &component.state_store_var_ident;
-            let state_store_bind = &component.state_store_bind_ident;
-
-            quote! {
-                let mut #state_store_bind = measure_export(ExportStage::StoreBind, || #state_store.bind_mut());
-            }
-        })
-        .collect();
-
-    let state_remove_blocks: Vec<TokenStream2> = spec
-        .all
-        .iter()
-        .map(|component| {
-            let state_store = &component.state_store_var_ident;
-
-            quote! {
-                measure_export(ExportStage::Removal, || #state_store.bind_mut().remove_entity(entity_id));
-            }
-        })
-        .collect();
-
-    let opt_removed_apply_blocks: Vec<TokenStream2> = opt_removed_reader_idents
-        .iter()
-        .map(|removed_reader| {
-            quote! {
-                for entity in query_iter(optional_removed_readers.#removed_reader.read()) {
-                    // Revisit the full optional set so simultaneous removals are not lost.
-                    process_entity(entity, false);
-                }
-            }
-        })
-        .collect();
     // Benchmark counters and removal tests opt in; ordinary builds omit the API and its work.
     let test_update_notice =
         cfg!(feature = "bridge-test-api").then(|| quote! { Updated(i64, i64), });
@@ -437,14 +312,13 @@ pub fn expand(input: TokenStream) -> TokenStream {
     let expanded = quote! {
         pub mod #module_ident {
             use super::*;
-            use bevy::ecs::system::SystemParam;
             use bevy::prelude::*;
             use bevy_godot4::prelude::*;
+            use bevy_godot4::export::StoreCache;
             use bevy_godot4::export::profiling::{ExportProfile, Stage as ExportStage, measure as measure_export, query_iter};
             use godot::prelude::*;
             use godot::classes::Engine;
             use std::collections::{HashMap, HashSet, VecDeque};
-            use std::marker::PhantomData;
 
             #[allow(dead_code)]
             fn __export_composed_requires_export_config() {
@@ -970,45 +844,45 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 }
             }
 
+            #[derive(Debug)]
+            struct ResolvedStores {
+                #( #store_fields: Gd<#state_alias_idents>, )*
+            }
+
             #[derive(Debug, Default)]
-            struct #exporter_accessor_impl_ident {
+            struct #exporter_accessor_ident {
                 node: Option<Gd<#exporter_ident>>,
+                stores: StoreCache<ResolvedStores>,
                 had_report_missing: bool,
                 had_report_invalid: bool,
             }
 
-            #[derive(SystemParam)]
-            struct #exporter_accessor_ident<'w, 's> {
-                gd: NonSendMut<'w, #exporter_accessor_impl_ident>,
-                phantom: PhantomData<&'s ()>,
-            }
-
-            impl #exporter_accessor_ident<'_, '_> {
+            impl #exporter_accessor_ident {
                 fn get(&mut self, app: &mut BevyAppSubsystem) -> Option<Gd<#exporter_ident>> {
-                    if let Some(cached) = self.gd.node.as_ref() {
+                    if let Some(cached) = self.node.as_ref() {
                         if cached.is_instance_valid() {
                             return Some(cached.clone());
                         }
 
-                        if !self.gd.had_report_invalid {
+                        if !self.had_report_invalid {
                             godot_error!(
                                 "{} accessor: cached exporter became invalid after initial resolve",
                                 stringify!(#exporter_ident)
                             );
-                            self.gd.had_report_invalid = true;
+                            self.had_report_invalid = true;
                         }
                         return None;
                     }
 
-                    if self.gd.had_report_missing {
+                    if self.had_report_missing {
                         return None;
                     }
 
                     let host = app.host_node();
 
                     let Some(exporter) = host.try_get_node_as::<#exporter_ident>(stringify!(#exporter_ident)) else {
-                        self.gd.node = None;
-                        self.gd.had_report_missing = true;
+                        self.node = None;
+                        self.had_report_missing = true;
                         godot_error!(
                             "{} accessor: failed initial resolve under BevyApp host",
                             stringify!(#exporter_ident)
@@ -1016,7 +890,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
                         return None;
                     };
 
-                    self.gd.node = Some(exporter.clone());
+                    self.node = Some(exporter.clone());
                     Some(exporter)
                 }
             }
@@ -1027,10 +901,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 updated: Query<Entity, #updated_filter>,
                 mut removed: RemovedComponents<#tag_ty>,
                 #optional_removed_readers_param
-                snapshot: Query<( #( #snapshot_types, )* ), With<#tag_ty>>,
+                snapshot: Query<( #snapshot_types ), With<#tag_ty>>,
                 mut identity: IdentitySubsystem,
                 mut app: BevyAppSubsystem,
-                mut exporter_accessor: #exporter_accessor_ident,
+                mut exporter_accessor: NonSendMut<#exporter_accessor_ident>,
+                mut emitted_entity_ids: Local<HashSet<i64>>,
             ) {
                 // Observe the original query flow without buffering or reordering entities.
                 let _profile = ExportProfile::begin(stringify!(#system_ident));
@@ -1046,19 +921,24 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     return;
                 };
                 let mut exporter = measure_export(ExportStage::StoreBind, || exporter.bind_mut());
-                let state_store_owner: Gd<Node> = measure_export(ExportStage::Resolve, || app.host_node());
-                #( #state_store_resolve_blocks )*
+                let cache = &mut exporter_accessor.stores;
+                let stores = measure_export(ExportStage::Resolve, || {
+                    cache.resolve(&app, |owner| ResolvedStores {
+                        #( #store_fields: #state_alias_idents::resolve(owner.clone()).unwrap_or_else(|| {
+                            panic!("{} failed to resolve {} singleton store before export tick",
+                                stringify!(#exporter_ident), stringify!(#state_alias_idents))
+                        }), )*
+                    })
+                });
 
-                let mut created_bits: HashSet<u64> = HashSet::new();
-
-                if any_created {
-                    for entity in query_iter(created.iter()) {
-                        measure_export(ExportStage::Deduplicate, || created_bits.insert(entity.to_bits()));
-                    }
-                }
-
-                let mut emitted_entity_ids: HashSet<i64> = HashSet::new();
-
+                // Creation runs first and always records the published identity.
+                // Updates and optional removals share that same duplicate check.
+                emitted_entity_ids.clear();
+                // Publication is queued. No listener runs while this batch borrows
+                // the stores, so all changed entities can use the same guards.
+                #(
+                    let mut #bindings = measure_export(ExportStage::StoreBind, || stores.#store_fields.bind_mut());
+                )*
                 #test_update_listeners
                 let mut process_entity = |entity: Entity, is_created: bool| {
                     // Removal readers can also contain already-despawned entities.
@@ -1073,7 +953,6 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     let mut changed_candidate = false;
 
                     {
-                        #( #state_store_entity_bind_blocks )*
                         #( #req_apply_blocks )*
                         #( #opt_apply_blocks )*
                     }
@@ -1096,20 +975,21 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
                 if any_updated {
                     for entity in query_iter(updated.iter()) {
-                        if measure_export(ExportStage::Deduplicate, || created_bits.contains(&entity.to_bits())) {
-                            continue;
-                        }
-
                         process_entity(entity, false);
                     }
                 }
 
-                #( #opt_removed_apply_blocks )*
+                // Revisit all optional fields together when several disappear at once.
+                #(
+                    for entity in query_iter(optional_removed_readers.#opt_removed_reader_idents.read()) {
+                        process_entity(entity, false);
+                    }
+                )*
 
                 if any_removed {
                     for entity in query_iter(removed.read()) {
                         if let Some(entity_id) = measure_export(ExportStage::Snapshot, || identity.try_get_identity(entity)) {
-                            #( #state_remove_blocks )*
+                            #( measure_export(ExportStage::Removal, || #bindings.remove_entity(entity_id)); )*
                             measure_export(ExportStage::Removal, || exporter.cleanup_entity(entity_id));
                             measure_export(ExportStage::Signal, || exporter.enqueue_notice(EntityNotice::Removed(entity_id)));
                         }
@@ -1123,7 +1003,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
             impl Plugin for #plugin_ident {
                 fn build(&self, app: &mut App) {
-                    app.init_non_send::<#exporter_accessor_impl_ident>();
+                    app.init_non_send::<#exporter_accessor_ident>();
                     app.add_systems(PostUpdate, #system_ident);
                 }
             }
@@ -1138,4 +1018,28 @@ pub fn expand(input: TokenStream) -> TokenStream {
     };
 
     expanded.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spec;
+    use syn::parse_str;
+
+    #[test]
+    fn component_order_and_optional_fields_survive_qualified_names() {
+        let spec = parse_str::<Spec>(
+            r#"name: "Unit", tag: Unit, components: [
+                core::option::Option<game::HealthTransferConfig>, game::PoseExportConfig,
+            ]"#,
+        ).unwrap();
+        assert_eq!(spec.all[0].binding_ident, "health_data");
+        assert_eq!(spec.optional[0].binding_ident, "health_data");
+        assert_eq!(spec.required[0].binding_ident, "pose_data");
+    }
+
+    #[test]
+    fn a_missing_comma_cannot_silently_drop_a_store() {
+        let declaration = r#"name: "Unit", tag: Unit, components: [HealthConfig PoseConfig]"#;
+        assert!(parse_str::<Spec>(declaration).is_err());
+    }
 }

@@ -17,6 +17,7 @@ use super::storage::{Bucket, ClassKey};
 #[derive(GodotClass)]
 #[class(init, base=RefCounted)]
 pub struct NodeRegistry {
+    pub(super) revision: u64,
     pub(super) bucket_map: HashMap<ClassKey, Bucket>,
     pub(super) native_key_map: HashMap<String, Vec<ClassKey>>,
     pub(super) native_matcher: Option<Gd<GDScript>>,

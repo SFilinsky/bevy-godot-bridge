@@ -83,8 +83,7 @@ pub struct PerformanceMetrics {
     time_accum: f64,
     bevy_app: Option<Gd<BevyApp>>,
     scope_id: AppScopeId,
-    counter_generation: u64,
-    counter_names: PackedStringArray,
+    counters: CounterReader,
     work_counts: Option<WorkCounts>,
     godot_counter_map: BTreeMap<(String, String), Gd<PerformanceWorkCounter>>,
 
@@ -94,7 +93,7 @@ pub struct PerformanceMetrics {
 
 impl PerformanceMetrics {
     pub fn resolve(host: &Gd<Node>) -> Option<Gd<PerformanceMetrics>> {
-        let Ok(app) = crate::app::BevyApp::resolve(host) else {
+        let Ok(app) = BevyApp::resolve(host) else {
             return None;
         };
 
@@ -110,8 +109,7 @@ impl INode for PerformanceMetrics {
             time_accum: 0.0,
             bevy_app: None,
             scope_id: GLOBAL_APP_SCOPE_ID,
-            counter_generation: 0,
-            counter_names: PackedStringArray::new(),
+            counters: CounterReader::default(),
             work_counts: None,
             godot_counter_map: BTreeMap::new(),
             base,
@@ -134,8 +132,7 @@ impl INode for PerformanceMetrics {
     fn exit_tree(&mut self) {
         self.bevy_app = None;
         self.scope_id = GLOBAL_APP_SCOPE_ID;
-        self.counter_names.clear();
-        self.counter_generation = 0;
+        self.counters = CounterReader::default();
         self.work_counts = None;
         self.godot_counter_map.clear();
     }
@@ -216,37 +213,13 @@ impl PerformanceMetrics {
     /// contents, so a later frame cannot change a writer's snapshot.
     #[func]
     fn capture_counters(&mut self) -> VarDictionary {
-        let sample = sample_counters(self.scope_id, self.counter_generation, self.counter_names.len());
-        if self.counter_generation != sample.generation {
-            self.counter_names.clear();
-            self.counter_generation = sample.generation;
-        }
-        for name in sample.new_names {
-            self.counter_names.push(&GString::from(&name));
-        }
-        let mut result = VarDictionary::new();
-        result.set("names", &self.counter_names);
-        result.set("kinds", &PackedByteArray::from(sample.kinds.as_slice()));
-        result.set("calls", &PackedInt64Array::from(sample.calls.as_slice()));
-        result.set("total_ms", &PackedFloat64Array::from(sample.total_ms.as_slice()));
-        for (key, values) in ["a1", "a5", "a30"].into_iter().zip(sample.recent_ms) {
-            result.set(key, &PackedFloat64Array::from(values.as_slice()));
-        }
-        result
-    }
-
-    fn build_metrics_snapshot(&self) -> Array<Gd<SystemPerformanceEntryDto>> {
-        let mut arr: Array<Gd<SystemPerformanceEntryDto>> = Array::new();
-        for entry in get_sorted_metrics_for_scope(self.scope_id) {
-            arr.push(&Gd::<SystemPerformanceEntryDto>::from(entry));
-        }
-        arr
+        self.counters.capture(self.scope_id)
     }
 
     /// Returns an Array[SystemPerformanceEntryDto], with schedules first then systems.
     #[func]
     pub fn get_metrics(&self) -> Array<Gd<SystemPerformanceEntryDto>> {
-        self.build_metrics_snapshot()
+        entries(get_sorted_metrics_for_scope(self.scope_id))
     }
 
     #[func]
@@ -260,18 +233,14 @@ impl PerformanceMetrics {
     }
 
     fn emit_metrics_update(&mut self) {
-        let entries = self.build_metrics_snapshot();
+        let entries = self.get_metrics();
         self.signals().metrics_updated().emit(&entries);
     }
 
     /// Returns timings not linked to a particular Godot-hosted Bevy app.
     #[func]
     pub fn get_global_metrics(&self) -> Array<Gd<SystemPerformanceEntryDto>> {
-        let mut arr: Array<Gd<SystemPerformanceEntryDto>> = Array::new();
-        for entry in get_sorted_metrics() {
-            arr.push(&Gd::<SystemPerformanceEntryDto>::from(entry));
-        }
-        arr
+        entries(get_sorted_metrics())
     }
 
     #[func]
@@ -281,4 +250,38 @@ impl PerformanceMetrics {
 
     #[signal]
     fn metrics_updated(entries: Array<Gd<SystemPerformanceEntryDto>>);
+}
+
+/// Each reader tracks its own position in the append-only name list.
+/// Two readers can sample the same app at different times.
+#[derive(Default)]
+struct CounterReader {
+    generation: u64,
+    names: PackedStringArray,
+}
+
+impl CounterReader {
+    fn capture(&mut self, scope: AppScopeId) -> VarDictionary {
+        let sample = sample_counters(scope, self.generation, self.names.len());
+        if self.generation != sample.generation {
+            self.names.clear();
+            self.generation = sample.generation;
+        }
+        for name in sample.new_names {
+            self.names.push(&GString::from(&name));
+        }
+        let mut result = VarDictionary::new();
+        result.set("names", &self.names);
+        result.set("kinds", &PackedByteArray::from(sample.kinds.as_slice()));
+        result.set("calls", &PackedInt64Array::from(sample.calls.as_slice()));
+        result.set("total_ms", &PackedFloat64Array::from(sample.total_ms.as_slice()));
+        for (key, values) in ["a1", "a5", "a30"].into_iter().zip(sample.recent_ms) {
+            result.set(key, &PackedFloat64Array::from(values.as_slice()));
+        }
+        result
+    }
+}
+
+fn entries(metrics: Vec<SystemMetricsEntry>) -> Array<Gd<SystemPerformanceEntryDto>> {
+    metrics.into_iter().map(Gd::<SystemPerformanceEntryDto>::from).collect()
 }

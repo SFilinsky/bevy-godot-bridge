@@ -20,6 +20,29 @@ the Godot 4.7 interface. Run the example with Godot 4.8.
 Bridge contracts should be documented in the bridge itself: code comments, module docs, this README, or docs under
 `bevy-godot-docs/`. Public macros, traits, and Godot nodes should explain what they do and when to use them.
 
+### Recording frequent timing samples
+
+A game with hundreds of measured systems can spend longer building a report
+than running the code it measures. For a live table sorted for display, use
+`PerformanceMetrics.get_metrics()`. For a recorder, call `capture_counters()`
+once per sample on the main thread. Hand the returned table to the writer
+and treat it as read-only. Each index identifies one row across these columns.
+
+| Column | Meaning |
+| --- | --- |
+| `names` | Row names in discovery order |
+| `kinds` | 1 for a system, 2 for a schedule that groups systems, 0 to skip |
+| `calls`, `total_ms` | Number of calls and accumulated milliseconds |
+| `a1`, `a5`, `a30` | Smoothed milliseconds per call over 1, 5 and 30 seconds |
+
+Use the names and kinds from the same sample. A new app can have the same
+row count and a different order. A row can change kind. Avoid adding a
+schedule to the systems it already includes. To verify a reader, capture
+both formats before the next update, match by name and compare calls,
+averages and totals. Check the first read separately because it copies names.
+
+For exporters, see [when to reuse store references](src/scene/node_registry/README.md#reusing-store-references-during-export).
+
 ### Startup Initialization Contract
 
 `BevyApp` owns the Bevy update loop. It waits for Godot scene initialization before the first Bevy update.
