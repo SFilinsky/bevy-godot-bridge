@@ -595,6 +595,47 @@ pub fn get_grouped_metrics_for_scope(
     (schedules, systems)
 }
 
+/// A complete counter sample for the match recorder. Row names are append-only
+/// within a table. Copy new names only, and release the lock before calling Godot.
+#[derive(Default)]
+pub(super) struct CounterSample {
+    pub generation: u64,
+    pub new_names: Vec<String>,
+    pub kinds: Vec<u8>,
+    pub calls: Vec<i64>,
+    pub total_ms: Vec<f64>,
+    pub recent_ms: [Vec<f64>; 3],
+}
+
+pub(super) fn sample_counters(scope: AppScopeId, generation: u64, known: usize) -> CounterSample {
+    let Some(app) = TIMINGS.get(&scope) else {
+        return CounterSample::default();
+    };
+    let count = app.metrics.len();
+    let mut sample = CounterSample {
+        generation: app.generation.0,
+        kinds: Vec::with_capacity(count),
+        calls: Vec::with_capacity(count),
+        total_ms: Vec::with_capacity(count),
+        recent_ms: [Vec::with_capacity(count), Vec::with_capacity(count), Vec::with_capacity(count)],
+        ..CounterSample::default()
+    };
+    let first = if generation == sample.generation { known } else { 0 };
+    sample.new_names.extend(app.metrics[first..].iter().map(|row| row.name.clone()));
+    for row in &app.metrics {
+        let m = &row.live;
+        // Match the UI's system and schedule filters. Keep indices stable even
+        // for an unclassified span, which the reader will skip.
+        sample.kinds.push(if row.kind.is_system { 1 } else if row.kind.is_schedule { 2 } else { 0 });
+        sample.calls.push(m.calls.min(i64::MAX as u64) as i64);
+        sample.total_ms.push(m.total * 1000.0);
+        sample.recent_ms[0].push(m.ewma_1s * 1000.0);
+        sample.recent_ms[1].push(m.ewma_5s * 1000.0);
+        sample.recent_ms[2].push(m.ewma_30s * 1000.0);
+    }
+    sample
+}
+
 /// Returns timings not linked to a Godot-hosted Bevy app.
 pub fn get_sorted_metrics() -> Vec<SystemMetricsEntry> {
     get_sorted_metrics_for_scope(GLOBAL_APP_SCOPE_ID)

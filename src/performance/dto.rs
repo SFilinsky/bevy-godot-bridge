@@ -4,7 +4,7 @@ use super::allowed;
 use super::work_counts::{PerformanceWorkCounter, PerformanceWorkWindow, WorkCounts};
 use crate::app::BevyApp;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
-use godot::builtin::{Array, GString, VarDictionary};
+use godot::builtin::{Array, GString, PackedByteArray, PackedFloat64Array, PackedInt64Array, PackedStringArray, VarDictionary};
 use godot::classes::{INode, Node};
 use godot::obj::{Base, Gd, NewGd};
 use godot::prelude::*;
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use crate::performance::layer::{
     AppScopeId, GLOBAL_APP_SCOPE_ID, SystemMetricsEntry, get_sorted_metrics,
-    get_sorted_metrics_for_scope,
+    get_sorted_metrics_for_scope, sample_counters,
 };
 use bevy_godot4::prelude::bridge_dto;
 
@@ -83,6 +83,8 @@ pub struct PerformanceMetrics {
     time_accum: f64,
     bevy_app: Option<Gd<BevyApp>>,
     scope_id: AppScopeId,
+    counter_generation: u64,
+    counter_names: PackedStringArray,
     work_counts: Option<WorkCounts>,
     godot_counter_map: BTreeMap<(String, String), Gd<PerformanceWorkCounter>>,
 
@@ -108,6 +110,8 @@ impl INode for PerformanceMetrics {
             time_accum: 0.0,
             bevy_app: None,
             scope_id: GLOBAL_APP_SCOPE_ID,
+            counter_generation: 0,
+            counter_names: PackedStringArray::new(),
             work_counts: None,
             godot_counter_map: BTreeMap::new(),
             base,
@@ -130,6 +134,8 @@ impl INode for PerformanceMetrics {
     fn exit_tree(&mut self) {
         self.bevy_app = None;
         self.scope_id = GLOBAL_APP_SCOPE_ID;
+        self.counter_names.clear();
+        self.counter_generation = 0;
         self.work_counts = None;
         self.godot_counter_map.clear();
     }
@@ -204,6 +210,29 @@ impl PerformanceMetrics {
         self.work_counts
             .as_ref()
             .map(|counts| PerformanceWorkWindow::new(counts.window()))
+    }
+
+    /// Freeze one table for background reporting. Packed arrays own their
+    /// contents, so a later frame cannot change a writer's snapshot.
+    #[func]
+    fn capture_counters(&mut self) -> VarDictionary {
+        let sample = sample_counters(self.scope_id, self.counter_generation, self.counter_names.len());
+        if self.counter_generation != sample.generation {
+            self.counter_names.clear();
+            self.counter_generation = sample.generation;
+        }
+        for name in sample.new_names {
+            self.counter_names.push(&GString::from(&name));
+        }
+        let mut result = VarDictionary::new();
+        result.set("names", &self.counter_names);
+        result.set("kinds", &PackedByteArray::from(sample.kinds.as_slice()));
+        result.set("calls", &PackedInt64Array::from(sample.calls.as_slice()));
+        result.set("total_ms", &PackedFloat64Array::from(sample.total_ms.as_slice()));
+        for (key, values) in ["a1", "a5", "a30"].into_iter().zip(sample.recent_ms) {
+            result.set(key, &PackedFloat64Array::from(values.as_slice()));
+        }
+        result
     }
 
     fn build_metrics_snapshot(&self) -> Array<Gd<SystemPerformanceEntryDto>> {
