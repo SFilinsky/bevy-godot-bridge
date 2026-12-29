@@ -33,7 +33,7 @@ pub use crate::import::settings::RequiredSettings;
 pub use crate::import::{
     importers::EntityImporter, plugins::EntityInitializationPlugin,
     position::plugins::PositionInitializationPlugin, sets::PostEntityInitSet,
-    subsystems::IdentitySubsystem,
+    subsystems::{IdentitySubsystem, PublishedIdentities},
 };
 pub use crate::performance::layer::{
     MeasurementTimer, clear_benchmark_capture_gameplay_phase_for_current_scope, enter_app_scope,

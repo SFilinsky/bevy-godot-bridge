@@ -20,7 +20,7 @@ pub mod subsystems {
     use bevy::ecs::entity::Entities;
     use bevy::ecs::system::SystemParam;
     use bevy::prelude::NonSend;
-    use bevy::prelude::{Commands, Entity, Query, ResMut, Resource};
+    use bevy::prelude::{Commands, Entity, Query, Res, ResMut, Resource};
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 
@@ -28,6 +28,20 @@ pub mod subsystems {
     pub(crate) struct IdentityRegistry {
         by_entity: HashMap<Entity, i64>,
         by_id: HashMap<i64, Entity>,
+    }
+
+    /// Look up an already published ID without allocating an ID or scheduling a write.
+    #[derive(SystemParam)]
+    pub struct PublishedIdentities<'w> {
+        registry: Res<'w, IdentityRegistry>,
+        entities: &'w Entities,
+    }
+
+    impl PublishedIdentities<'_> {
+        pub fn resolve_entity(&self, id: i64) -> Option<Entity> {
+            let entity = *self.registry.by_id.get(&id)?;
+            self.entities.contains(entity).then_some(entity)
+        }
     }
 
     /// Connects Godot entity IDs to Bevy entities.
