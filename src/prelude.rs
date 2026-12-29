@@ -28,7 +28,7 @@ pub use crate::app::pipeline::output::{print_to_host, verbose_output};
 pub use crate::export::FixedEntityExports;
 pub use crate::export::publication::ExportPublication;
 pub use crate::export::queues::source::QueueSource;
-pub use crate::export::queues::{ExportEventsPlugin, ExportMessagesPlugin, ExportQueue};
+pub use crate::export::queues::{ExportEventsPlugin, ExportMessagesPlugin, ExportQueue, QueueBinding};
 pub use crate::export::state::publication::StatePublication;
 pub use crate::export::state::snapshots::SnapshotPair;
 pub use crate::import::queue::{ImportQueue, ImportQueuePlugin};

@@ -431,9 +431,9 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
             use ::bevy_godot4::prelude::{DtoOf, DataTransferConfig, TransferDto, TransferSnapshot, IdentitySubsystem, bridge_dto};
             use ::bevy_godot4::actions::ActionStatus;
             use ::bevy_godot4::prelude::record_detail_duration_for_current_scope;
-            use ::bevy_godot4::prelude::{BevyApp, UpdateDispatcher, ExportPublication, OccurrenceStream,
+            use ::bevy_godot4::prelude::{BevyApp, UpdateDispatcher, ExportQueue, QueueBinding, OccurrenceStream,
                 ExportValue, UpdatePayload, UpdateReceiver, UpdateSubscription};
-            use std::rc::{Rc, Weak};
+            use std::rc::Rc;
             use ::bevy_godot4::prelude::{InitializationCoordinator, InitializationPhase};
             use ::godot::classes::{Node, RefCounted};
             use ::godot::obj::{Base, Gd};
@@ -644,11 +644,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 q: VecDeque<ApiRequest>,
             }
 
-            #[derive(Default)]
-            struct ApiResponseQueue {
-                q: VecDeque<ApiResponse>,
-                publication: Option<Weak<ExportPublication>>,
-            }
+            type ApiResponseQueue = ExportQueue<ApiResponse>;
 
             use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
@@ -662,27 +658,10 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 }
             }
 
-            impl ApiResponseQueue {
-                fn push(&mut self, response: ApiResponse) {
-                    self.q.push_back(response);
-                    if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
-                        publication.request();
-                    }
-                }
-            }
-
             fn enqueue_requests_for_app(app: &mut Gd<BevyApp>, reqs: Vec<ApiRequest>) {
                 app.bind_mut().enqueue_input(move |world| {
                     world.non_send_mut::<ApiRequestQueue>().q.extend(reqs);
                 });
-            }
-
-            fn drain_responses_for_app(app: &mut Gd<BevyApp>) -> Vec<ApiResponse> {
-                let mut drained = Vec::new();
-                app.bind_mut().with_world_mut(|world| {
-                    drained.extend(world.non_send_mut::<ApiResponseQueue>().q.drain(..));
-                });
-                drained
             }
 
             #[derive(Debug, Clone)]
@@ -1465,7 +1444,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 instances_by_execution_id: HashMap<ExecutionId, Gd<#instance_name>>,
                 static_data_cache: Option<Gd<StaticDataDto>>,
                 pending_static_data_sync: bool,
-                response_publication: Option<Rc<ExportPublication>>,
+                response_publication: Option<QueueBinding<ApiResponse>>,
             }
 
             #[godot_api]
@@ -1478,7 +1457,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                             self.bevy_app = Some(app.clone());
                             self.pending_static_data_sync = self.static_data_cache.is_some();
 
-                            if self.pending_static_data_sync && app.bind().get_app().is_some() {
+                            if self.pending_static_data_sync && app.bind().is_initialized() {
                                 if let Some(static_data) = self.static_data_cache.as_ref().cloned() {
                                     enqueue_requests_for_app(&mut app, vec![ApiRequest {
                                         action_instance_id: None,
@@ -1525,25 +1504,21 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                     let host = self.base().clone();
                     let Some(mut dispatcher) = UpdateDispatcher::resolve(&host) else { return; };
                     let id = self.to_gd().instance_id();
-                    let publication = dispatcher.bind_mut().register_publication(false, move || {
-                        if let Ok(mut node) = Gd::<#node_name>::try_from_instance_id(id) {
-                            if node.is_inside_tree() { node.bind_mut().publish_responses(); }
-                        }
-                    });
                     app.bind_mut().with_world_mut(|world| {
                         let mut queue = world.non_send_mut::<ApiResponseQueue>();
-                        queue.publication = Some(Rc::downgrade(&publication));
-                        // Responses queued before registration must not wait for another result.
-                        if !queue.q.is_empty() { publication.request(); }
+                        self.response_publication = Some(queue.bind(&mut dispatcher.bind_mut(), move |responses| {
+                            if let Ok(mut node) = Gd::<#node_name>::try_from_instance_id(id) {
+                                if node.is_inside_tree() { node.bind_mut().publish_responses(responses); }
+                            }
+                        }));
                     });
-                    self.response_publication = Some(publication);
                 }
-                fn publish_responses(&mut self) {
+                fn publish_responses(&mut self, responses: Vec<ApiResponse>) {
                     let Some(mut app) = self.bevy_app.as_ref().cloned() else {
                         return;
                     };
 
-                    if self.pending_static_data_sync && app.bind().get_app().is_some() {
+                    if self.pending_static_data_sync && app.bind().is_initialized() {
                         if let Some(static_data) = self.static_data_cache.as_ref().cloned() {
                             enqueue_requests_for_app(&mut app, vec![ApiRequest {
                                 action_instance_id: None,
@@ -1553,7 +1528,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         self.pending_static_data_sync = false;
                     }
 
-                    for response in drain_responses_for_app(&mut app) {
+                    for response in responses {
                         match response {
                             ApiResponse::Check(action_instance_id, report, payload, reason) => {
                                 if let Some(instance) = self.instances_by_action_instance_id.get(&action_instance_id) {
@@ -1610,7 +1585,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         return;
                     };
 
-                    if self.pending_static_data_sync && app.bind().get_app().is_some() {
+                    if self.pending_static_data_sync && app.bind().is_initialized() {
                         if let Some(static_data) = self.static_data_cache.as_ref().cloned() {
                             enqueue_requests_for_app(&mut app, vec![ApiRequest {
                                 action_instance_id: None,
