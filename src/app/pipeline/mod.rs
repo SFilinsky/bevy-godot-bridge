@@ -13,7 +13,7 @@ use bevy::app::{App, FixedUpdate};
 use bevy::ecs::schedule::ApplyDeferred;
 use std::any::TypeId;
 use bevy::prelude::{Fixed, Resource, Time, World};
-use std::env;
+use std::env::{var, var_os};
 use std::time::{Duration, Instant};
 
 /// Opt in only after checking that FixedUpdate uses no engine objects and
@@ -29,7 +29,7 @@ pub(super) enum Mode {
 
 impl Mode {
     pub fn requested() -> Option<Self> {
-        match env::var("BEVY_FRAME_MODE").as_deref() {
+        match var("BEVY_FRAME_MODE").as_deref() {
             Ok("parallel") => Some(Self::Parallel),
             Ok("inline") => Some(Self::Inline),
             Ok("sequential") | Err(_) => None,
@@ -87,7 +87,7 @@ impl Pipeline {
             inline_fallbacks: 0,
             max_wait: Duration::ZERO,
             total_wait: Duration::ZERO,
-            trace: env::var_os("BEVY_FRAME_TRACE").is_some(),
+            trace: var_os("BEVY_FRAME_TRACE").is_some(),
         }
     }
 

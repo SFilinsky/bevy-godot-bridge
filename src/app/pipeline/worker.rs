@@ -8,7 +8,7 @@ use bevy::prelude::World;
 use std::mem::swap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
-use std::thread::{self, Builder, JoinHandle};
+use std::thread::{Builder, JoinHandle, Result as ThreadResult};
 use std::time::{Duration, Instant};
 
 struct Request {
@@ -19,7 +19,7 @@ struct Request {
 
 struct ResultBatch {
     request: Request,
-    result: thread::Result<()>,
+    result: ThreadResult<()>,
     work: Duration,
     ready: Instant,
     lines: Lines,

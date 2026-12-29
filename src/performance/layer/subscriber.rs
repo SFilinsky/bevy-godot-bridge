@@ -1,7 +1,7 @@
 //! Bevy stores the tracing ID with each system. Reuse it to find the timer
 //! without looking up name and type metadata for each execution.
 
-use super::{AppScopeId, CURRENT_APP_SCOPE_ID, SystemSpan, classify};
+use super::{AppScopeId, CURRENT_APP_SCOPE_ID, GLOBAL_APP_SCOPE_ID, SystemSpan, classify};
 use std::time::Instant;
 use std::{cell::RefCell, sync::Mutex};
 use tracing::{
@@ -102,7 +102,7 @@ impl Subscriber for TimingSubscriber {
         // Prefer the executing match, then the match that created the span.
         let entry = &mut spans.entries[slot(id)];
         if let Some(timer) = &mut entry.timer {
-            let scope = if scope_id == super::GLOBAL_APP_SCOPE_ID { entry.owner } else { scope_id };
+            let scope = if scope_id == GLOBAL_APP_SCOPE_ID { entry.owner } else { scope_id };
             timer.finish(start, scope, now);
         }
     }

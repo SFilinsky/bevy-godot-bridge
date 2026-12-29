@@ -6,7 +6,7 @@ use bevy::prelude::{NonSend, Res, ResMut, Resource, Time};
 use bevy::time::{Fixed, TimePlugin, TimeUpdateStrategy};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::thread::{self, ThreadId};
+use std::thread::{ThreadId, current, sleep};
 use std::time::Duration;
 
 #[derive(Default, Resource)]
@@ -20,12 +20,12 @@ fn fixture() -> App {
     app.add_plugins(TimePlugin)
         .insert_resource(Time::<Fixed>::from_hz(8.0))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
-        .insert_non_send(Rc::new(thread::current().id()))
+        .insert_non_send(Rc::new(current().id()))
         .init_resource::<Sequence>();
     macro_rules! record {
         ($stage:ident) => {
             app.add_systems($stage, |time: Res<Time>, mut log: ResMut<Sequence>, owner: NonSend<Rc<ThreadId>>| {
-                assert_eq!(**owner, thread::current().id());
+                assert_eq!(**owner, current().id());
                 log.order.push((stringify!($stage), time.elapsed()));
             });
         };
@@ -39,7 +39,7 @@ fn fixture() -> App {
     record!(Last);
     app.add_systems(FixedUpdate, |time: Res<Time>, mut log: ResMut<Sequence>| {
         log.order.push(("tick", time.elapsed()));
-        log.threads.push(thread::current().id());
+        log.threads.push(current().id());
     });
     app.update();
     app
@@ -76,7 +76,7 @@ fn same_clock_and_order_with_or_without_draws() {
     let parallel = replay(Some(Mode::Parallel));
     assert_eq!(reference.order, inline.order);
     assert_eq!(reference.order, parallel.order);
-    let host = thread::current().id();
+    let host = current().id();
     assert_eq!(parallel.threads.len(), 5);
     assert_ne!(parallel.threads[0], host);
     assert_eq!(parallel.threads[1..4], [host; 3]);
@@ -86,7 +86,7 @@ fn same_clock_and_order_with_or_without_draws() {
 #[test]
 fn a_late_result_is_measured_and_consumed_exactly_once() {
     let mut app = fixture();
-    app.add_systems(FixedUpdate, || thread::sleep(Duration::from_millis(20)));
+    app.add_systems(FixedUpdate, || sleep(Duration::from_millis(20)));
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(125)));
     let mut p = Pipeline::new(app.world(), 0, Mode::Parallel);
     p.begin(app.world_mut(), 1);
