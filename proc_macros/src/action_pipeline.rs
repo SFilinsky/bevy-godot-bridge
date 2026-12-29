@@ -1685,9 +1685,12 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         .add_systems(
                             FixedUpdate,
                             (
-                                push_checks_runner_system,
                                 apply_exec_system,
+                                push_checks_runner_system,
                             )
+                                // A purchase can change the next preview. Publish its
+                                // result first without flushing unrelated scene edits.
+                                .chain_ignore_deferred()
                                 .in_set(#action_set),
                         )
                         .add_systems(FixedPostUpdate, publish_out_system.in_set(#action_set));
