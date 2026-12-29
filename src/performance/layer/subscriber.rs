@@ -1,8 +1,7 @@
 //! Bevy stores the tracing ID with each system. Reuse it to find the timer
 //! without looking up name and type metadata for each execution.
 
-use super::{AppScopeId, CURRENT_APP_SCOPE_ID, SystemSpan, classify};
-use std::sync::atomic::Ordering;
+use super::{AppScopeId, CURRENT_APP_SCOPE_ID, GLOBAL_APP_SCOPE_ID, SystemSpan, classify};
 use std::time::Instant;
 use std::{cell::RefCell, sync::Mutex};
 use tracing::{
@@ -23,6 +22,7 @@ struct Spans {
 
 struct SpanEntry {
     references: usize,
+    owner: AppScopeId,
     timer: Option<SystemSpan>,
 }
 
@@ -44,6 +44,7 @@ impl Subscriber for TimingSubscriber {
     fn new_span(&self, attrs: &Attributes<'_>) -> Id {
         let entry = SpanEntry {
             references: 1,
+            owner: CURRENT_APP_SCOPE_ID.get(),
             timer: classify(attrs),
         };
         let mut spans = self.0.lock().unwrap();
@@ -83,7 +84,7 @@ impl Subscriber for TimingSubscriber {
             stack.push((
                 id.clone(),
                 Instant::now(),
-                CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed),
+                CURRENT_APP_SCOPE_ID.get(),
             ))
         });
     }
@@ -97,8 +98,12 @@ impl Subscriber for TimingSubscriber {
             return;
         };
         let mut spans = self.0.lock().unwrap();
-        if let Some(timer) = &mut spans.entries[slot(id)].timer {
-            timer.finish(start, scope_id, now);
+        // A cloned span can run on a task thread without a match context.
+        // Prefer the executing match, then the match that created the span.
+        let entry = &mut spans.entries[slot(id)];
+        if let Some(timer) = &mut entry.timer {
+            let scope = if scope_id == GLOBAL_APP_SCOPE_ID { entry.owner } else { scope_id };
+            timer.finish(start, scope, now);
         }
     }
 }

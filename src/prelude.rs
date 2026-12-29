@@ -23,9 +23,12 @@ pub use crate::entities::prepared_view::{
     PreparedEntityView, PreparedViewReserve, PreparedViewSlot,
 };
 pub use crate::entities::registry::EntityRegistry;
+pub use crate::app::pipeline::FrameOverlap;
+pub use crate::app::pipeline::output::{print_to_host, verbose_output};
+pub use crate::export::FixedEntityExports;
 pub use crate::export::publication::ExportPublication;
 pub use crate::export::queues::source::QueueSource;
-pub use crate::export::queues::{ExportEventsPlugin, ExportMessagesPlugin, ExportQueue};
+pub use crate::export::queues::{ExportEventsPlugin, ExportMessagesPlugin, ExportQueue, QueueBinding};
 pub use crate::export::state::publication::StatePublication;
 pub use crate::export::state::snapshots::SnapshotPair;
 pub use crate::import::queue::{ImportQueue, ImportQueuePlugin};
@@ -33,7 +36,7 @@ pub use crate::import::settings::RequiredSettings;
 pub use crate::import::{
     importers::EntityImporter, plugins::EntityInitializationPlugin,
     position::plugins::PositionInitializationPlugin, sets::PostEntityInitSet,
-    subsystems::IdentitySubsystem,
+    subsystems::{IdentitySubsystem, PublishedIdentities},
 };
 pub use crate::performance::layer::{
     MeasurementTimer, clear_benchmark_capture_gameplay_phase_for_current_scope, enter_app_scope,

@@ -107,7 +107,7 @@ fn expand_spec(spec: Spec) -> TokenStream2 {
                 pub fn bind_bevy_app(&mut self, app: Gd<BevyApp>) {
                     // Dropping an old binding cancels its subscribers before attaching anew.
                     self.source = None;
-                    self.source = QueueSource::bind(app, self.to_gd().instance_id().to_i64());
+                    self.source = QueueSource::bind(app);
                     if self.source.is_none() { godot_error!("{} needs an initialized app with its export plugin", stringify!(#queue_name)); }
                 }
 

@@ -10,20 +10,25 @@
 use std::marker::PhantomData;
 #[cfg(feature = "bridge-transport-profiling")]
 use std::time::{Duration, Instant};
-use std::vec::Drain;
+use crate::updates::dispatcher::UpdateDispatcher;
+use std::cell::RefCell;
+use std::mem::take;
+use std::vec::IntoIter;
 
 use bevy::ecs::schedule::common_conditions::on_message;
 
 use crate::export::publication::ExportPublication;
 use bevy::prelude::{
     App, Event, IntoScheduleConfigs, Message, MessageReader, NonSendMut, On, Plugin, PostUpdate,
-    World,
+    Last, World,
 };
 use godot::builtin::Array;
 use godot::obj::Gd;
 use std::rc::{Rc, Weak};
 
+use crate::app::pipeline::FrameOverlap;
 use crate::app::subsystem::BevyAppIdAllocatorRef;
+use bevy::prelude::{ResMut, Resource};
 use crate::data::config::DataTransferConfig;
 use crate::data::types::TransferSnapshot;
 use crate::import::subsystems::{IdentityRegistry, IdentitySubsystem};
@@ -34,44 +39,72 @@ use crate::import::subsystems::{IdentityRegistry, IdentitySubsystem};
 /// Producers add values in Bevy, and the typed Godot queue drains them later.
 /// The queue does not know where values came from or how Godot presents them.
 pub struct ExportQueue<T, C = ()> {
-    value_list: Vec<T>,
+    values: Rc<RefCell<Vec<T>>>,
     publication: Option<Weak<ExportPublication>>,
-    owner_id: Option<i64>,
     config_marker: PhantomData<fn() -> C>,
 }
 
+/// The host can deliver a completed batch without borrowing the running world.
+/// Rebinding the queue or destroying its world invalidates the previous reader.
+pub struct QueueBinding<T> {
+    values: Weak<RefCell<Vec<T>>>,
+    _publication: Rc<ExportPublication>,
+}
+
+impl<T> QueueBinding<T> {
+    pub fn is_attached(&self) -> bool {
+        self.values.strong_count() != 0
+    }
+}
+
 impl<T, C> ExportQueue<T, C> {
-    /// Keep repeated occurrences; only the request to publish them is coalesced.
+    /// Keep repeated occurrences. Only the request to publish them is coalesced.
     pub fn push(&mut self, value: T) {
-        self.value_list.push(value);
+        self.values.borrow_mut().push(value);
         if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
             publication.request();
         }
     }
 
-    pub fn drain(&mut self) -> Drain<'_, T> {
-        self.value_list.drain(..)
+    pub fn drain(&mut self) -> IntoIter<T> {
+        take(&mut *self.values.borrow_mut()).into_iter()
     }
 
-    pub(crate) fn set_publication(&mut self, publication: &Rc<ExportPublication>, owner_id: i64) {
-        self.publication = Some(Rc::downgrade(publication));
-        self.owner_id = Some(owner_id);
-        if !self.value_list.is_empty() {
+    fn new_reader(&mut self) -> Weak<RefCell<Vec<T>>> {
+        let pending = take(&mut *self.values.borrow_mut());
+        self.values = Rc::new(RefCell::new(pending));
+        Rc::downgrade(&self.values)
+    }
+
+    /// Both endpoints run on the scene thread. Only owned snapshots pass
+    /// through the queue, and callbacks can enqueue more work safely.
+    #[doc(hidden)]
+    pub fn bind(&mut self, dispatcher: &mut UpdateDispatcher, deliver: impl Fn(Vec<T>) + 'static) -> QueueBinding<T>
+    where
+        T: 'static,
+    {
+        let values = self.new_reader();
+        let receiver = values.clone();
+        let publication = dispatcher.register_publication(false, move || {
+            let Some(values) = receiver.upgrade() else { return };
+            let batch = take(&mut *values.borrow_mut());
+            if !batch.is_empty() {
+                deliver(batch);
+            }
+        });
+        self.publication = Some(Rc::downgrade(&publication));
+        if !self.values.borrow().is_empty() {
             publication.request();
         }
-    }
-
-    pub(crate) fn belongs_to(&self, owner_id: i64) -> bool {
-        self.owner_id == Some(owner_id)
+        QueueBinding { values, _publication: publication }
     }
 }
 
 impl<T, C> Default for ExportQueue<T, C> {
     fn default() -> Self {
         Self {
-            value_list: Vec::new(),
+            values: Rc::default(),
             publication: None,
-            owner_id: None,
             config_marker: PhantomData,
         }
     }
@@ -132,12 +165,21 @@ impl<C> Plugin for ExportEventsPlugin<C>
 where
     C: DataTransferConfig + 'static,
     C::DataType: Event + Clone + 'static,
+    C::Snapshot: Send + Sync,
 {
     fn build(&self, app: &mut App) {
         app.init_resource::<IdentityRegistry>()
             .init_non_send::<BevyAppIdAllocatorRef>()
-            .init_non_send::<ExportQueue<C::Snapshot, C>>()
-            .add_observer(collect_events::<C>);
+            .init_non_send::<ExportQueue<C::Snapshot, C>>();
+        if app.world().contains_resource::<FrameOverlap>() {
+            // Resolve entity references while the source still exists. Only the
+            // scene owner can notify subscribers, after the update has completed.
+            app.insert_resource(Captured::<C, C::Snapshot>(Vec::new(), PhantomData))
+                .add_observer(capture::<C>)
+                .add_systems(Last, publish::<C>);
+        } else {
+            app.add_observer(collect_events::<C>);
+        }
     }
 }
 
@@ -174,6 +216,33 @@ fn collect_messages<C>(
     // Copy source values so they remain valid after Bevy clears its Messages.
     for message in message_reader.read() {
         queue.push(C::snapshot_from_data(message, &mut identity));
+    }
+}
+
+#[derive(Resource)]
+struct Captured<C: 'static, T: Send + Sync + 'static>(Vec<T>, PhantomData<fn() -> C>);
+
+fn capture<C>(
+    event: On<C::DataType>,
+    mut batch: ResMut<Captured<C, C::Snapshot>>,
+    mut identity: IdentitySubsystem,
+) where
+    C: DataTransferConfig + 'static,
+    C::DataType: Event,
+    C::Snapshot: Send + Sync,
+{
+    batch.0.push(C::snapshot_from_data(event.event(), &mut identity));
+}
+
+fn publish<C>(
+    mut batch: ResMut<Captured<C, C::Snapshot>>,
+    mut queue: NonSendMut<ExportQueue<C::Snapshot, C>>,
+) where
+    C: DataTransferConfig + 'static,
+    C::Snapshot: Send + Sync,
+{
+    for snapshot in batch.0.drain(..) {
+        queue.push(snapshot);
     }
 }
 
@@ -290,6 +359,19 @@ mod tests {
 
         assert_eq!(queue.drain().collect::<Vec<_>>(), vec![10, 10, 20]);
         assert!(queue.drain().next().is_none());
+    }
+
+    #[test]
+    fn reconnect_preserves_pending_values_but_invalidates_the_old_reader() {
+        let mut queue = ExportQueue::<i32>::default();
+        let old = queue.new_reader();
+        queue.push(1);
+        let current = queue.new_reader();
+        assert!(old.upgrade().is_none());
+        queue.push(2);
+        assert_eq!(*current.upgrade().unwrap().borrow(), [1, 2]);
+        drop(queue);
+        assert!(current.upgrade().is_none());
     }
 
     #[test]

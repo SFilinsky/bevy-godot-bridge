@@ -66,7 +66,7 @@ mod systems {
     use super::intentions::InitializePositionIntention;
     use bevy::prelude::*;
     use bevy_godot4::prelude::IdentitySubsystem;
-    use godot::global::godot_error;
+    use bevy_godot4::prelude::print_to_host;
 
     pub(super) fn handle_initialize_position(
         mut ev: MessageReader<InitializePositionIntention>,
@@ -76,11 +76,11 @@ mod systems {
     ) {
         for InitializePositionIntention { godot_id, position } in ev.read().copied() {
             let Some(entity) = identity.resolve_entity(godot_id) else {
-                godot_error!(
+                print_to_host(true, format_args!(
                     "Trying to set position for godot_id={} but no matching Bevy entity found. \
                      Make sure EntityImporter initialized it before PositionImporter runs.",
                     godot_id
-                );
+                ));
                 continue;
             };
 

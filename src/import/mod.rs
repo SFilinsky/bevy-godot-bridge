@@ -19,15 +19,31 @@ pub mod subsystems {
     use crate::app::subsystem::BevyAppIdAllocatorRef;
     use bevy::ecs::entity::Entities;
     use bevy::ecs::system::SystemParam;
-    use bevy::prelude::NonSend;
-    use bevy::prelude::{Commands, Entity, Query, ResMut, Resource};
+    use bevy::prelude::{Commands, Entity, Query, Res, ResMut, Resource};
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 
     #[derive(Resource, Default, Debug)]
     pub(crate) struct IdentityRegistry {
+        // Only the shared counter belongs with the lookup tables. Resolving a
+        // gameplay ID must never borrow a host node or a thread-bound value.
+        pub(crate) allocator: BevyAppIdAllocatorRef,
         by_entity: HashMap<Entity, i64>,
         by_id: HashMap<i64, Entity>,
+    }
+
+    /// Look up an already published ID without allocating an ID or scheduling a write.
+    #[derive(SystemParam)]
+    pub struct PublishedIdentities<'w> {
+        registry: Res<'w, IdentityRegistry>,
+        entities: &'w Entities,
+    }
+
+    impl PublishedIdentities<'_> {
+        pub fn resolve_entity(&self, id: i64) -> Option<Entity> {
+            let entity = *self.registry.by_id.get(&id)?;
+            self.entities.contains(entity).then_some(entity)
+        }
     }
 
     /// Connects Godot entity IDs to Bevy entities.
@@ -39,7 +55,6 @@ pub mod subsystems {
         identities: Query<'w, 's, (Entity, &'static GodotIdentity)>,
         registry: ResMut<'w, IdentityRegistry>,
         entities: &'w Entities,
-        allocator: NonSend<'w, BevyAppIdAllocatorRef>,
         commands: Commands<'w, 's>,
     }
 
@@ -78,7 +93,7 @@ pub mod subsystems {
                 return id;
             }
 
-            let id = self.allocator.0.fetch_add(1, Ordering::Relaxed);
+            let id = self.registry.allocator.0.fetch_add(1, Ordering::Relaxed);
             self.bind_identity(entity, id);
             id
         }

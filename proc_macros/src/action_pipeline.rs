@@ -431,9 +431,9 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
             use ::bevy_godot4::prelude::{DtoOf, DataTransferConfig, TransferDto, TransferSnapshot, IdentitySubsystem, bridge_dto};
             use ::bevy_godot4::actions::ActionStatus;
             use ::bevy_godot4::prelude::record_detail_duration_for_current_scope;
-            use ::bevy_godot4::prelude::{BevyApp, UpdateDispatcher, ExportPublication, OccurrenceStream,
+            use ::bevy_godot4::prelude::{BevyApp, UpdateDispatcher, ExportQueue, QueueBinding, OccurrenceStream,
                 ExportValue, UpdatePayload, UpdateReceiver, UpdateSubscription};
-            use std::rc::{Rc, Weak};
+            use std::rc::Rc;
             use ::bevy_godot4::prelude::{InitializationCoordinator, InitializationPhase};
             use ::godot::classes::{Node, RefCounted};
             use ::godot::obj::{Base, Gd};
@@ -644,53 +644,24 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 q: VecDeque<ApiRequest>,
             }
 
-            #[derive(Default)]
-            struct ApiResponseQueue {
-                q: VecDeque<ApiResponse>,
-                publication: Option<Weak<ExportPublication>>,
-            }
+            type ApiResponseQueue = ExportQueue<ApiResponse>;
 
-            #[derive(Resource, Default, Debug)]
-            struct ActionInstanceSeq {
-                next: ActionInstanceId,
-            }
+            use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+            // Both the headless caller and the scene can issue orders in this app.
+            #[derive(Resource, Clone, Default, Debug)]
+            struct ActionInstanceSeq(Arc<AtomicU64>);
 
             impl ActionInstanceSeq {
-                fn next(&mut self) -> ActionInstanceId {
-                    self.next = self.next.wrapping_add(1);
-                    self.next
-                }
-            }
-
-            impl ApiResponseQueue {
-                fn push(&mut self, response: ApiResponse) {
-                    self.q.push_back(response);
-                    if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
-                        publication.request();
-                    }
+                fn next(&self) -> ActionInstanceId {
+                    self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
                 }
             }
 
             fn enqueue_requests_for_app(app: &mut Gd<BevyApp>, reqs: Vec<ApiRequest>) {
-                app.bind_mut().with_world_mut(|world| {
+                app.bind_mut().enqueue_input(move |world| {
                     world.non_send_mut::<ApiRequestQueue>().q.extend(reqs);
                 });
-            }
-
-            fn drain_responses_for_app(app: &mut Gd<BevyApp>) -> Vec<ApiResponse> {
-                let mut drained = Vec::new();
-                app.bind_mut().with_world_mut(|world| {
-                    drained.extend(world.non_send_mut::<ApiResponseQueue>().q.drain(..));
-                });
-                drained
-            }
-
-            fn next_action_instance_id_for_app(app: &mut Gd<BevyApp>) -> ActionInstanceId {
-                let mut id = 0;
-                app.bind_mut().with_world_mut(|world| {
-                    id = world.resource_mut::<ActionInstanceSeq>().next();
-                });
-                id
             }
 
             #[derive(Debug, Clone)]
@@ -1016,7 +987,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
             #[derive(SystemParam)]
             pub struct #subsystem_name<'w, 's> {
                 pub manager: ResMut<'w, Manager>,
-                sequence: ResMut<'w, ActionInstanceSeq>,
+                sequence: Res<'w, ActionInstanceSeq>,
                 subsystems: ParamSet<'w, 's, ( #( #action_subsystem_paramset_types, )* )>,
             }
 
@@ -1468,11 +1439,12 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 #[base]
                 base: Base<Node>,
                 bevy_app: Option<Gd<BevyApp>>,
+                sequence: Option<ActionInstanceSeq>,
                 instances_by_action_instance_id: HashMap<ActionInstanceId, Gd<#instance_name>>,
                 instances_by_execution_id: HashMap<ExecutionId, Gd<#instance_name>>,
                 static_data_cache: Option<Gd<StaticDataDto>>,
                 pending_static_data_sync: bool,
-                response_publication: Option<Rc<ExportPublication>>,
+                response_publication: Option<QueueBinding<ApiResponse>>,
             }
 
             #[godot_api]
@@ -1485,7 +1457,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                             self.bevy_app = Some(app.clone());
                             self.pending_static_data_sync = self.static_data_cache.is_some();
 
-                            if self.pending_static_data_sync && app.bind().get_app().is_some() {
+                            if self.pending_static_data_sync && app.bind().is_initialized() {
                                 if let Some(static_data) = self.static_data_cache.as_ref().cloned() {
                                     enqueue_requests_for_app(&mut app, vec![ApiRequest {
                                         action_instance_id: None,
@@ -1511,6 +1483,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 }
 
                 fn exit_tree(&mut self) {
+                    self.sequence = None;
                     self.response_publication = None;
                     for instance in self.instances_by_action_instance_id.values() {
                         if let Some(updates) = &instance.bind().updates { updates.clear(); }
@@ -1527,28 +1500,25 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                     if self.response_publication.is_some() { return; }
                     let Some(mut app) = self.bevy_app.clone() else { return; };
                     if !app.bind().is_initialized() { return; }
+                    self.sequence = Some(app.bind().get_app().unwrap().world().resource::<ActionInstanceSeq>().clone());
                     let host = self.base().clone();
                     let Some(mut dispatcher) = UpdateDispatcher::resolve(&host) else { return; };
                     let id = self.to_gd().instance_id();
-                    let publication = dispatcher.bind_mut().register_publication(false, move || {
-                        if let Ok(mut node) = Gd::<#node_name>::try_from_instance_id(id) {
-                            if node.is_inside_tree() { node.bind_mut().publish_responses(); }
-                        }
-                    });
                     app.bind_mut().with_world_mut(|world| {
                         let mut queue = world.non_send_mut::<ApiResponseQueue>();
-                        queue.publication = Some(Rc::downgrade(&publication));
-                        // Responses queued before registration must not wait for another result.
-                        if !queue.q.is_empty() { publication.request(); }
+                        self.response_publication = Some(queue.bind(&mut dispatcher.bind_mut(), move |responses| {
+                            if let Ok(mut node) = Gd::<#node_name>::try_from_instance_id(id) {
+                                if node.is_inside_tree() { node.bind_mut().publish_responses(responses); }
+                            }
+                        }));
                     });
-                    self.response_publication = Some(publication);
                 }
-                fn publish_responses(&mut self) {
+                fn publish_responses(&mut self, responses: Vec<ApiResponse>) {
                     let Some(mut app) = self.bevy_app.as_ref().cloned() else {
                         return;
                     };
 
-                    if self.pending_static_data_sync && app.bind().get_app().is_some() {
+                    if self.pending_static_data_sync && app.bind().is_initialized() {
                         if let Some(static_data) = self.static_data_cache.as_ref().cloned() {
                             enqueue_requests_for_app(&mut app, vec![ApiRequest {
                                 action_instance_id: None,
@@ -1558,7 +1528,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         self.pending_static_data_sync = false;
                     }
 
-                    for response in drain_responses_for_app(&mut app) {
+                    for response in responses {
                         match response {
                             ApiResponse::Check(action_instance_id, report, payload, reason) => {
                                 if let Some(instance) = self.instances_by_action_instance_id.get(&action_instance_id) {
@@ -1615,7 +1585,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         return;
                     };
 
-                    if self.pending_static_data_sync && app.bind().get_app().is_some() {
+                    if self.pending_static_data_sync && app.bind().is_initialized() {
                         if let Some(static_data) = self.static_data_cache.as_ref().cloned() {
                             enqueue_requests_for_app(&mut app, vec![ApiRequest {
                                 action_instance_id: None,
@@ -1654,7 +1624,11 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         panic!("[{}] start() called before BevyApp binding", #action_name);
                     };
 
-                    let action_instance_id = next_action_instance_id_for_app(&mut app);
+                    let sequence = self.sequence.get_or_insert_with(|| {
+                        app.bind().get_app().expect("start requires an initialized app")
+                            .world().resource::<ActionInstanceSeq>().clone()
+                    });
+                    let action_instance_id = sequence.next();
                     let instance = #instance_name::new_with_instance_id(action_instance_id, app.clone());
                     self.instances_by_action_instance_id
                         .insert(action_instance_id, instance.clone());
@@ -1686,7 +1660,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         return;
                     };
 
-                    if app.bind().get_app().is_none() {
+                    if !app.bind().is_initialized() {
                         return;
                     }
 
@@ -1711,9 +1685,12 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         .add_systems(
                             FixedUpdate,
                             (
-                                push_checks_runner_system,
                                 apply_exec_system,
+                                push_checks_runner_system,
                             )
+                                // A purchase can change the next preview. Publish its
+                                // result first without flushing unrelated scene edits.
+                                .chain_ignore_deferred()
                                 .in_set(#action_set),
                         )
                         .add_systems(FixedPostUpdate, publish_out_system.in_set(#action_set));

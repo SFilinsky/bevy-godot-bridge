@@ -292,7 +292,7 @@ pub mod systems {
 }
 
 pub mod plugin {
-    use bevy::app::{App, FixedPreUpdate, FixedUpdate, Plugin};
+    use bevy::app::{App, FixedPreUpdate, FixedPostUpdate, Plugin};
 
     use crate::debug::cuboids::resources::{CuboidDriver, DebugCuboidRequests};
     use crate::debug::cuboids::systems::{apply_cuboids, ensure_parent};
@@ -303,7 +303,7 @@ pub mod plugin {
             app.init_resource::<DebugCuboidRequests>()
                 .insert_non_send(CuboidDriver::default())
                 .add_systems(FixedPreUpdate, ensure_parent)
-                .add_systems(FixedUpdate, apply_cuboids);
+                .add_systems(FixedPostUpdate, apply_cuboids);
         }
     }
 }

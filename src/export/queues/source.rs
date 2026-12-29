@@ -1,8 +1,7 @@
 //! Bind an exported event queue to ordered delivery after Bevy returns.
 use crate::app::BevyApp;
 use crate::data::config::DataTransferConfig;
-use crate::export::publication::ExportPublication;
-use crate::export::queues::{ExportQueue, snapshot_batch_to_dtos};
+use crate::export::queues::{ExportQueue, QueueBinding, snapshot_batch_to_dtos};
 use crate::updates::dispatcher::UpdateDispatcher;
 use crate::updates::occurrences::OccurrenceStream;
 use crate::updates::subscriptions::{ExportValue, UpdateSubscription};
@@ -35,57 +34,27 @@ impl<C: DataTransferConfig + 'static> UpdatePayload for QueueBatch<C> {
 
 /// Runtime shared by every generated event queue; no event-specific behavior lives here.
 pub struct QueueSource<C: DataTransferConfig + 'static> {
-    app: Gd<BevyApp>,
-    owner_id: i64,
     stream: Rc<OccurrenceStream<QueueBatch<C>>>,
-    _publication: Rc<ExportPublication>,
+    binding: QueueBinding<C::Snapshot>,
 }
 
 impl<C: DataTransferConfig + 'static> QueueSource<C> {
-    pub fn bind(mut app: Gd<BevyApp>, owner_id: i64) -> Option<Self> {
+    pub fn bind(mut app: Gd<BevyApp>) -> Option<Self> {
         if !app.is_instance_valid() || !app.bind().is_initialized() {
             return None;
         }
         let mut dispatcher = UpdateDispatcher::resolve(&app.clone().upcast())?;
         let stream = dispatcher.bind_mut().occurrence_stream();
         let pending = Rc::downgrade(&stream);
-        let source_app = app.clone();
-        // Bevy only requests publication; all draining and callbacks happen afterward.
-        let publication = dispatcher.bind_mut().register_publication(false, move || {
-            let Some(stream) = pending.upgrade() else {
-                return;
-            };
-            if !source_app.is_instance_valid() || !source_app.bind().is_initialized() {
-                return;
-            }
-            let mut source_app = source_app.clone();
-            source_app.bind_mut().with_world_mut(|world| {
-                let Some(mut queue) = world.get_non_send_mut::<ExportQueue<C::Snapshot, C>>()
-                else {
-                    return;
-                };
-                if !queue.belongs_to(owner_id) {
-                    return;
-                }
-                let values = queue.drain().collect::<Vec<_>>();
-                if !values.is_empty() {
-                    stream.push(QueueBatch::<C>(values));
-                }
-            });
-        });
-        let mut bound = false;
-        app.bind_mut().with_world_mut(|world| {
-            if let Some(mut queue) = world.get_non_send_mut::<ExportQueue<C::Snapshot, C>>() {
-                queue.set_publication(&publication, owner_id);
-                bound = true;
+        let mut host = app.bind_mut();
+        let mut queue = host.get_app_mut()?.world_mut()
+            .get_non_send_mut::<ExportQueue<C::Snapshot, C>>()?;
+        let binding = queue.bind(&mut dispatcher.bind_mut(), move |values| {
+            if let Some(stream) = pending.upgrade() {
+                stream.push(QueueBatch::<C>(values));
             }
         });
-        bound.then_some(Self {
-            app,
-            owner_id,
-            stream,
-            _publication: publication,
-        })
+        Some(Self { stream, binding })
     }
 
     pub fn subscribe(
@@ -97,17 +66,7 @@ impl<C: DataTransferConfig + 'static> QueueSource<C> {
     }
 
     pub fn is_attached(&self) -> bool {
-        if !self.app.is_instance_valid() || !self.app.bind().is_initialized() {
-            return false;
-        }
-        let mut app = self.app.clone();
-        let mut attached = false;
-        app.bind_mut().with_world_mut(|world| {
-            attached = world
-                .get_non_send::<ExportQueue<C::Snapshot, C>>()
-                .is_some_and(|queue| queue.belongs_to(self.owner_id));
-        });
-        attached
+        self.binding.is_attached()
     }
 }
 

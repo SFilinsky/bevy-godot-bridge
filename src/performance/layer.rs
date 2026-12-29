@@ -5,6 +5,7 @@ use subscriber::TimingSubscriber;
 
 use super::measurement_gate::{collecting, enable_collection};
 observe! { use super::startup::{detail, marker, system}; }
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -122,7 +123,7 @@ impl MeasurementTimer {
 pub fn measure_work<T>(_name: &'static str, work: impl FnOnce() -> T) -> T {
     observe! {
         if collecting() {
-            return measure_for_scope(CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed), _name, work);
+            return measure_for_scope(CURRENT_APP_SCOPE_ID.get(), _name, work);
         }
     }
     work()
@@ -150,7 +151,9 @@ observe! {
 pub const GLOBAL_APP_SCOPE_ID: AppScopeId = 0;
 
 static NEXT_APP_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
-static CURRENT_APP_SCOPE_ID: AtomicU64 = AtomicU64::new(GLOBAL_APP_SCOPE_ID);
+thread_local! {
+    static CURRENT_APP_SCOPE_ID: Cell<AppScopeId> = const { Cell::new(GLOBAL_APP_SCOPE_ID) };
+}
 
 // A sample updates both the live display and the recording. Keep them together
 // so a worker takes one lock and borrows the labels already stored for this app.
@@ -282,7 +285,7 @@ fn record_duration(name: &str, duration: Duration, is_detail: bool) {
     if !collecting() {
         return;
     }
-    let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
+    let scope_id = CURRENT_APP_SCOPE_ID.get();
     record_system_duration(
         scope_id,
         name,
@@ -355,21 +358,21 @@ pub fn clear_metrics_for_scope(scope_id: AppScopeId) {
     TIMINGS.remove(&scope_id);
 }
 
-/// Restores the previously active global timing group when dropped.
+/// Restores the previous timing group on this thread when dropped.
 pub struct AppScopeGuard {
     prev_scope_id: AppScopeId,
 }
 
 impl Drop for AppScopeGuard {
     fn drop(&mut self) {
-        CURRENT_APP_SCOPE_ID.store(self.prev_scope_id, Ordering::Relaxed);
+        CURRENT_APP_SCOPE_ID.set(self.prev_scope_id);
     }
 }
 
 /// Makes one timing group active for all recorded timings until the returned
-/// value is dropped. Do not overlap these guards from different threads.
+/// value is dropped. The worker and host can measure different matches.
 pub fn enter_app_scope(scope_id: AppScopeId) -> AppScopeGuard {
-    let prev_scope_id = CURRENT_APP_SCOPE_ID.swap(scope_id, Ordering::Relaxed);
+    let prev_scope_id = CURRENT_APP_SCOPE_ID.replace(scope_id);
     AppScopeGuard { prev_scope_id }
 }
 
@@ -390,8 +393,8 @@ pub fn set_benchmark_capture_phase_for_current_scope(phase_name: impl Into<Strin
         return;
     }
     let phase_name = phase_name.into();
-    observe! { marker(CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed), &phase_name); }
-    let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
+    observe! { marker(CURRENT_APP_SCOPE_ID.get(), &phase_name); }
+    let scope_id = CURRENT_APP_SCOPE_ID.get();
     set_benchmark_capture_phase_for_scope(scope_id, phase_name);
 }
 
@@ -411,7 +414,7 @@ pub fn set_benchmark_capture_gameplay_phase_for_current_scope(phase_name: impl I
     if !collecting() {
         return;
     }
-    let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
+    let scope_id = CURRENT_APP_SCOPE_ID.get();
     set_benchmark_capture_gameplay_phase_for_scope(scope_id, phase_name);
 }
 
@@ -429,7 +432,7 @@ pub fn clear_benchmark_capture_gameplay_phase_for_current_scope() {
     if !collecting() {
         return;
     }
-    let scope_id = CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed);
+    let scope_id = CURRENT_APP_SCOPE_ID.get();
     clear_benchmark_capture_gameplay_phase_for_scope(scope_id);
 }
 
@@ -804,7 +807,7 @@ where
         if let Some(span) = ctx.span(id)
             && let Some(timer) = span.extensions_mut().get_mut::<SystemSpan>()
         {
-            timer.started = Some((Instant::now(), CURRENT_APP_SCOPE_ID.load(Ordering::Relaxed)));
+            timer.started = Some((Instant::now(), CURRENT_APP_SCOPE_ID.get()));
         }
     }
 

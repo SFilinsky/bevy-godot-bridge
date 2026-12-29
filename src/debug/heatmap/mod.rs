@@ -459,7 +459,7 @@ pub mod systems {
 }
 
 pub mod plugin {
-    use bevy::app::{App, FixedPreUpdate, FixedUpdate, Plugin};
+    use bevy::app::{App, FixedPreUpdate, FixedPostUpdate, Plugin};
     use bevy_godot4::debug::heatmap::systems::ensure_driver_parent;
 
     use crate::debug::heatmap::resources::{DebugHeatmapDriver, DebugHeatmapRequests};
@@ -472,7 +472,7 @@ pub mod plugin {
             app.init_resource::<DebugHeatmapRequests>()
                 .insert_non_send(DebugHeatmapDriver::default())
                 .add_systems(FixedPreUpdate, ensure_driver_parent)
-                .add_systems(FixedUpdate, apply_heatmaps);
+                .add_systems(FixedPostUpdate, apply_heatmaps);
         }
     }
 }
