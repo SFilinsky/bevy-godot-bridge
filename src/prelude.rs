@@ -23,6 +23,7 @@ pub use crate::entities::prepared_view::{
     PreparedEntityView, PreparedViewReserve, PreparedViewSlot,
 };
 pub use crate::entities::registry::EntityRegistry;
+pub use crate::export::FixedEntityExports;
 pub use crate::export::publication::ExportPublication;
 pub use crate::export::queues::source::QueueSource;
 pub use crate::export::queues::{ExportEventsPlugin, ExportMessagesPlugin, ExportQueue};

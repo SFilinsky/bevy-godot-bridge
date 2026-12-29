@@ -313,6 +313,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         pub mod #module_ident {
             use super::*;
             use bevy::prelude::*;
+            use bevy_godot4::export::FixedEntityExports;
             use bevy_godot4::prelude::*;
             use bevy_godot4::export::StoreCache;
             use bevy_godot4::export::profiling::{ExportProfile, Stage as ExportStage, measure as measure_export, query_iter};
@@ -1004,7 +1005,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
             impl Plugin for #plugin_ident {
                 fn build(&self, app: &mut App) {
                     app.init_non_send::<#exporter_accessor_ident>();
-                    app.add_systems(PostUpdate, #system_ident);
+                    if app.world().contains_resource::<FixedEntityExports>() {
+                        app.add_systems(PostUpdate, #system_ident.run_if(FixedEntityExports::due));
+                    } else {
+                        app.add_systems(PostUpdate, #system_ident);
+                    }
                 }
             }
         }
