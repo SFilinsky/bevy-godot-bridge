@@ -1660,7 +1660,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         return;
                     };
 
-                    if app.bind().get_app().is_none() {
+                    if !app.bind().is_initialized() {
                         return;
                     }
 

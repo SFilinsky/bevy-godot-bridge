@@ -657,7 +657,14 @@ impl INode for BevyApp {
                 && app.world().get_resource::<State<BevyLifecycleState>>()
                     .is_none_or(|phase| *phase.get() == BevyLifecycleState::Playing)
             {
-                *pipeline = Some(Pipeline::new(app.world(), self.performance_scope_id, mode));
+                match Pipeline::ready(app) {
+                    Ok(true) => *pipeline = Some(Pipeline::new(app.world(), self.performance_scope_id, mode)),
+                    Ok(false) => return,
+                    Err(reason) => {
+                        self.mode = None;
+                        godot_error!("Frame overlap disabled: {reason}");
+                    }
+                }
             }
         }
     }

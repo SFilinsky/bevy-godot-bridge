@@ -1,5 +1,6 @@
 use super::{Mode, Pipeline};
 use super::host::{Frame, Host};
+use bevy::ecs::schedule::ApplyDeferred;
 use bevy::app::{App, FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate, FixedUpdate, First, Last, Update};
 use bevy::prelude::{NonSend, Res, ResMut, Resource, Time};
 use bevy::time::{Fixed, TimePlugin, TimeUpdateStrategy};
@@ -111,7 +112,7 @@ fn failure_returns_the_world_to_the_host_without_retry() {
 }
 
 #[test]
-fn first_host_query_collects_once_and_repeated_draws_do_not_restart() {
+fn first_host_query_collects_once_and_repeated_submissions_do_not_restart() {
     let mut host = Host::new(fixture());
     let Frame { app, pipeline } = host.get_mut();
     let id = app.world().id();
@@ -127,4 +128,42 @@ fn first_host_query_collects_once_and_repeated_draws_do_not_restart() {
     let active = pipeline.as_mut().unwrap();
     active.finish(app.world_mut(), 11);
     assert_eq!((active.submitted, active.completed), (1, 1));
+}
+
+#[test]
+fn host_only_fixed_system_prevents_activation() {
+    let mut app = fixture();
+    app.add_systems(FixedUpdate, |_: NonSend<Rc<ThreadId>>| {});
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(125)));
+    app.update();
+    assert!(Pipeline::ready(&app).unwrap_err().contains("needs the scene thread"));
+}
+
+#[test]
+fn separate_matches_can_stop_with_a_request_in_flight() {
+    let mut left = Host::new(fixture());
+    let mut right = Host::new(fixture());
+    let left_id = left.get().app.world().id();
+    for (scope, host) in [(7, &mut left), (8, &mut right)] {
+        let Frame { app, pipeline } = host.get_mut();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(125)));
+        let active = pipeline.insert(Pipeline::new(app.world(), scope, Mode::Parallel));
+        active.begin(app.world_mut(), 1);
+        host.submit();
+    }
+    drop(left);
+    assert_ne!(right.get().app.world().id(), left_id);
+    assert_eq!(right.get().app.world().resource::<Sequence>().threads.len(), 1);
+    let Frame { app, pipeline } = right.get_mut();
+    pipeline.as_mut().unwrap().finish(app.world_mut(), 2);
+    drop(right);
+}
+
+#[test]
+fn command_flush_markers_do_not_require_the_scene_thread() {
+    let mut app = fixture();
+    app.add_systems(FixedUpdate, ApplyDeferred);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(125)));
+    app.update();
+    assert_eq!(Pipeline::ready(&app), Ok(true));
 }

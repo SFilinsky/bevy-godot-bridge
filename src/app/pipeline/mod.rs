@@ -1,5 +1,5 @@
 //! One update per active Godot process. Only the fixed gameplay schedule may
-//! borrow the world during drawing. The host owns all input and output code.
+//! borrow the world during presentation. The host owns all input and output code.
 pub(crate) mod output;
 pub(super) mod host;
 mod stages;
@@ -9,7 +9,9 @@ mod worker;
 
 use self::stages::Stages;
 use self::worker::{Timing, Worker};
-use bevy::app::FixedUpdate;
+use bevy::app::{App, FixedUpdate};
+use bevy::ecs::schedule::ApplyDeferred;
+use std::any::TypeId;
 use bevy::prelude::{Fixed, Resource, Time, World};
 use std::env;
 use std::time::{Duration, Instant};
@@ -58,6 +60,21 @@ pub(super) struct Pipeline {
 }
 
 impl Pipeline {
+    /// Startup initializes the schedule on the scene thread. Detect newly
+    /// registered scene-only systems here, even when their conditions are false.
+    pub fn ready(app: &App) -> Result<bool, String> {
+        let Some(schedule) = app.get_schedule(FixedUpdate) else { return Ok(false) };
+        let Ok(systems) = schedule.systems() else { return Ok(false) };
+        for (_, system) in systems {
+            // Bevy inserts ApplyDeferred as a marker. Its executor flushes
+            // queued commands at this point instead of running the marker.
+            if !system.is_send() && system.system_type() != TypeId::of::<ApplyDeferred>() {
+                return Err(format!("FixedUpdate system {} needs the scene thread. Move it to FixedPreUpdate or FixedPostUpdate before enabling overlap.", system.name()));
+            }
+        }
+        Ok(true)
+    }
+
     pub fn new(world: &World, scope: u64, mode: Mode) -> Self {
         Self {
             stages: Stages::from_world(world),

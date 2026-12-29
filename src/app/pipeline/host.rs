@@ -1,4 +1,4 @@
-//! While Godot draws it may never ask for the world. Return it at the next
+//! While presenting the scene, Godot can use published data. Return the world at the next
 //! update, or sooner if a host query actually needs it. A shared lookup may
 //! collect once, but only exclusive access can start another calculation.
 use super::Pipeline;
@@ -11,17 +11,16 @@ pub(in crate::app) struct Frame {
     pub pipeline: Option<Pipeline>,
 }
 
-#[derive(Default)]
 pub(in crate::app) struct Host {
     ready: OnceCell<Box<Frame>>,
-    drawing: Cell<Option<Box<Frame>>>,
+    in_flight: Cell<Option<Box<Frame>>>,
 }
 
 impl Host {
     pub fn new(app: App) -> Self {
         Self {
             ready: OnceCell::from(Box::new(Frame { app, pipeline: None })),
-            drawing: Cell::default(),
+            in_flight: Cell::default(),
         }
     }
 
@@ -30,12 +29,12 @@ impl Host {
     }
 
     pub fn submit(&mut self) {
-        // A second draw without another update must leave the same work in flight.
+        // A second submission without another update must leave the same work in flight.
         let Some(frame) = self.ready.get_mut() else { return };
         let Some(pipeline) = &mut frame.pipeline else { return };
         pipeline.submit(frame.app.world_mut());
         if pipeline.busy() {
-            self.drawing.set(self.ready.take());
+            self.in_flight.set(self.ready.take());
         }
     }
 
@@ -43,7 +42,7 @@ impl Host {
     pub fn get(&self) -> &Frame {
         let demand = Location::caller();
         self.ready.get_or_init(|| {
-            let mut frame = self.drawing.take().expect("failed gameplay update");
+            let mut frame = self.in_flight.take().expect("failed gameplay update");
             let pipeline = frame.pipeline.as_mut().unwrap();
             pipeline.collect(frame.app.world_mut());
             if pipeline.pending.as_ref().and_then(|pending| pending.timing.as_ref())

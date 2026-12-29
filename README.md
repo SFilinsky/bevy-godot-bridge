@@ -10,6 +10,52 @@ nodes, or scene contracts, the cleaner architecture wins.
 
 It was forked from [bevy_godot4](https://github.com/jrockett6/bevy_godot4), but the concept has changed substantially.
 
+## Try overlapping gameplay with presentation
+
+Leave `BEVY_FRAME_MODE` unset for normal sequential updates. To compare the
+same game with one update in flight, choose a profile that inserts
+`FrameOverlap` before installing event exporters. Set the environment variable
+before launching Godot. Other profiles ignore it.
+
+| Mode | What happens after the scene has started |
+| --- | --- |
+| `sequential` | Finish Bevy and deliver changes in the current display frame. |
+| `inline` | Deliver the preceding update and run all calculations on the host. This isolates the cost of the new timing. |
+| `parallel` | Deliver the preceding update while a worker computes fixed gameplay. |
+
+The bridge starts one update per active process call. The regular Bevy clock
+decides how many gameplay ticks are due. Startup, empty updates and catch-up
+with multiple ticks stay on the host. For one tick, the host accepts input
+and the worker runs `FixedUpdate`. The next update waits for the result if
+necessary. A host query that needs the world sooner can also force a wait.
+An input may be visible one display frame later. A slow worker never causes
+the bridge to skip a tick or repeat a command.
+
+Only enable this for one-world profiles with the standard Bevy main loop.
+Check custom schedules and changes to the loop order first. Keep scene calls,
+node handles, message delivery and debug drawing on the host. A worker may
+only touch data safe to use on that thread. An event must capture values
+while the source exists, including its identity. The captured snapshot must
+be safe to share across threads. The scene drains completed events and
+action replies without borrowing the running world. Use `enqueue_input`
+for runtime commands. Use the existing published values for display. A raw
+world query can see gameplay before the corresponding scene update.
+
+Set `BEVY_FRAME_TRACE=1` for individual split ticks. `issued` and `presented`
+are process frame numbers. `update` counts requests since activation.
+`fixed_us` is elapsed simulation time. The remaining fields with a
+`_us` suffix measure microseconds on the host clock. `wake_us` measures
+submission to worker start, `work_us` covers gameplay and `spare_us` tells
+how early the result was ready. Each missed handoff names the requester
+and records its wait even with tracing off. Check the `bridge_frames`
+summary at shutdown for unmatched updates, waits and inline fallbacks.
+
+A separate option, `FixedEntityExports`, skips unchanged entity scans
+between ticks. Insert it before installing entity exporters only when all
+changes and removals are visible at startup or on an update with a fixed
+tick. Keep the default for profiles that can change entities on other
+frames. Replies and individual events are always independent of that choice.
+
 ## Versions
 
 Build with Rust 1.97.1 and Bevy 0.20.1. The bridge uses godot-rust 0.5.6 with
