@@ -19,13 +19,15 @@ pub mod subsystems {
     use crate::app::subsystem::BevyAppIdAllocatorRef;
     use bevy::ecs::entity::Entities;
     use bevy::ecs::system::SystemParam;
-    use bevy::prelude::NonSend;
     use bevy::prelude::{Commands, Entity, Query, Res, ResMut, Resource};
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 
     #[derive(Resource, Default, Debug)]
     pub(crate) struct IdentityRegistry {
+        // Only the shared counter belongs with the lookup tables. Resolving a
+        // gameplay ID must never borrow a host node or a thread-bound value.
+        pub(crate) allocator: BevyAppIdAllocatorRef,
         by_entity: HashMap<Entity, i64>,
         by_id: HashMap<i64, Entity>,
     }
@@ -53,7 +55,6 @@ pub mod subsystems {
         identities: Query<'w, 's, (Entity, &'static GodotIdentity)>,
         registry: ResMut<'w, IdentityRegistry>,
         entities: &'w Entities,
-        allocator: NonSend<'w, BevyAppIdAllocatorRef>,
         commands: Commands<'w, 's>,
     }
 
@@ -92,7 +93,7 @@ pub mod subsystems {
                 return id;
             }
 
-            let id = self.allocator.0.fetch_add(1, Ordering::Relaxed);
+            let id = self.registry.allocator.0.fetch_add(1, Ordering::Relaxed);
             self.bind_identity(entity, id);
             id
         }

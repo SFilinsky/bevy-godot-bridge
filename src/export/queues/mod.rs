@@ -17,13 +17,15 @@ use bevy::ecs::schedule::common_conditions::on_message;
 use crate::export::publication::ExportPublication;
 use bevy::prelude::{
     App, Event, IntoScheduleConfigs, Message, MessageReader, NonSendMut, On, Plugin, PostUpdate,
-    World,
+    Last, World,
 };
 use godot::builtin::Array;
 use godot::obj::Gd;
 use std::rc::{Rc, Weak};
 
+use crate::app::pipeline::FrameOverlap;
 use crate::app::subsystem::BevyAppIdAllocatorRef;
+use bevy::prelude::{ResMut, Resource};
 use crate::data::config::DataTransferConfig;
 use crate::data::types::TransferSnapshot;
 use crate::import::subsystems::{IdentityRegistry, IdentitySubsystem};
@@ -132,12 +134,21 @@ impl<C> Plugin for ExportEventsPlugin<C>
 where
     C: DataTransferConfig + 'static,
     C::DataType: Event + Clone + 'static,
+    C::Snapshot: Send + Sync,
 {
     fn build(&self, app: &mut App) {
         app.init_resource::<IdentityRegistry>()
             .init_non_send::<BevyAppIdAllocatorRef>()
-            .init_non_send::<ExportQueue<C::Snapshot, C>>()
-            .add_observer(collect_events::<C>);
+            .init_non_send::<ExportQueue<C::Snapshot, C>>();
+        if app.world().contains_resource::<FrameOverlap>() {
+            // Resolve entity references while the source still exists. Only the
+            // scene owner can notify subscribers, after the update has completed.
+            app.insert_resource(Captured::<C, C::Snapshot>(Vec::new(), PhantomData))
+                .add_observer(capture::<C>)
+                .add_systems(Last, publish::<C>);
+        } else {
+            app.add_observer(collect_events::<C>);
+        }
     }
 }
 
@@ -174,6 +185,33 @@ fn collect_messages<C>(
     // Copy source values so they remain valid after Bevy clears its Messages.
     for message in message_reader.read() {
         queue.push(C::snapshot_from_data(message, &mut identity));
+    }
+}
+
+#[derive(Resource)]
+struct Captured<C: 'static, T: Send + Sync + 'static>(Vec<T>, PhantomData<fn() -> C>);
+
+fn capture<C>(
+    event: On<C::DataType>,
+    mut batch: ResMut<Captured<C, C::Snapshot>>,
+    mut identity: IdentitySubsystem,
+) where
+    C: DataTransferConfig + 'static,
+    C::DataType: Event,
+    C::Snapshot: Send + Sync,
+{
+    batch.0.push(C::snapshot_from_data(event.event(), &mut identity));
+}
+
+fn publish<C>(
+    mut batch: ResMut<Captured<C, C::Snapshot>>,
+    mut queue: NonSendMut<ExportQueue<C::Snapshot, C>>,
+) where
+    C: DataTransferConfig + 'static,
+    C::Snapshot: Send + Sync,
+{
+    for snapshot in batch.0.drain(..) {
+        queue.push(snapshot);
     }
 }
 

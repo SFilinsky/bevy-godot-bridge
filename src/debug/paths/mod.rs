@@ -289,7 +289,7 @@ pub mod systems {
 pub mod plugin {
     use crate::debug::paths::resources::{DebugPathRequests, PathDriver};
     use crate::debug::paths::systems::{apply_paths, ensure_parent};
-    use bevy::app::{App, FixedPreUpdate, FixedUpdate, Plugin};
+    use bevy::app::{App, FixedPreUpdate, FixedPostUpdate, Plugin};
 
     pub struct DebugPathVisualizationPlugin;
 
@@ -298,7 +298,7 @@ pub mod plugin {
             app.init_resource::<DebugPathRequests>()
                 .insert_non_send(PathDriver::default())
                 .add_systems(FixedPreUpdate, ensure_parent)
-                .add_systems(FixedUpdate, apply_paths);
+                .add_systems(FixedPostUpdate, apply_paths);
         }
     }
 }

@@ -1,6 +1,6 @@
 use bevy::prelude::{App, Entity, Event, Message};
 use bevy_godot4::prelude::{
-    DataTransferConfig, ExportEventsPlugin, ExportMessagesPlugin, ExportQueue, IdentitySubsystem,
+    DataTransferConfig, ExportEventsPlugin, ExportMessagesPlugin, ExportQueue, FrameOverlap, IdentitySubsystem,
     bridge_dto, export_queue,
 };
 
@@ -203,4 +203,27 @@ fn an_event_keeps_its_captured_identity_after_the_source_is_despawned() {
         .map(|value| value.sequence)
         .collect();
     assert_eq!(values, vec![0]);
+}
+
+#[test]
+fn buffered_events_keep_identity_and_order_after_removal() {
+    let mut app = App::new();
+    app.insert_resource(FrameOverlap)
+        .add_plugins(ExportEventsPlugin::<ReferencedEntityTransferConfig>::default());
+    let first = app.world_mut().spawn_empty().id();
+    let second = app.world_mut().spawn_empty().id();
+    for entity in [first, second, first] {
+        app.world_mut().trigger(ReferencedEntityEvent(entity));
+    }
+    app.world_mut().flush();
+    app.world_mut().despawn(first);
+    app.world_mut().despawn(second);
+    type Queue = ExportQueue<TestNotificationSnapshot, ReferencedEntityTransferConfig>;
+    assert_eq!(app.world_mut().non_send_mut::<Queue>().drain().count(), 0);
+    app.update();
+    let values: Vec<_> = app.world_mut().non_send_mut::<Queue>().drain()
+        .map(|value| value.sequence).collect();
+    assert_eq!(values, vec![0, 1, 0]);
+    app.update();
+    assert_eq!(app.world_mut().non_send_mut::<Queue>().drain().count(), 0);
 }

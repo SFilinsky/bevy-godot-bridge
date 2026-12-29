@@ -2,7 +2,10 @@ pub use crate::app::subsystem::BevyAppSubsystem;
 use crate::app::subsystem::{BevyAppHostPlugin, BevyAppIdAllocatorRef};
 use crate::scene::registration::{register_level_service_on_entry, scene_services};
 use crate::updates::dispatcher::UpdateDispatcher;
+use self::pipeline::host::{Frame, Host};
+use self::pipeline::{FrameOverlap, Mode, Pipeline};
 use bevy::app::App;
+use bevy::prelude::State;
 use godot::{
     builtin::NodePath,
     classes::{Engine, INode, Node},
@@ -12,6 +15,7 @@ use godot::{
 
 use crate::app::jobs::ActionQueue;
 use crate::import::plugins::IdentitySubsystemPlugin;
+use crate::import::subsystems::IdentityRegistry;
 use crate::performance::frame_measurements::FrameMeasurements;
 use crate::performance::update_snapshot::BevyUpdateSnapshot;
 use crate::performance::{WorkCounts, init_performance_tracing};
@@ -99,7 +103,8 @@ impl std::fmt::Display for BevyAppLookupError {
 pub struct BevyApp {
     #[export]
     update_dispatcher: Option<Gd<UpdateDispatcher>>,
-    app: Option<App>,
+    app: Option<Host>,
+    mode: Option<Mode>,
     app_builder: Option<fn(&mut App)>,
     app_profile_name: Option<&'static str>,
 
@@ -131,8 +136,7 @@ pub struct BevyApp {
 
 impl BevyApp {
     pub(crate) fn work_counts(&self) -> Option<WorkCounts> {
-        self.app
-            .as_ref()?
+        self.get_app()?
             .world()
             .get_resource::<WorkCounts>()
             .cloned()
@@ -191,13 +195,15 @@ impl BevyApp {
     }
 
     /// Returns Bevy after this Godot node has entered the scene tree.
+    #[track_caller]
     pub fn get_app(&self) -> Option<&App> {
-        self.app.as_ref()
+        Some(&self.app.as_ref()?.get().app)
     }
 
     /// Returns mutable access to Bevy after it has been created.
+    #[track_caller]
     pub fn get_app_mut(&mut self) -> Option<&mut App> {
-        self.app.as_mut()
+        Some(&mut self.app.as_mut()?.get_mut().app)
     }
 
     /// Returns whether this node currently has a Bevy world to run.
@@ -233,9 +239,59 @@ impl BevyApp {
         Self::resolve(&host).ok()
     }
 
+    /// Let a fixture with processing disabled take the same input batch as
+    /// a normal frame, without having to initialize an entire match.
+    #[cfg(feature = "bridge-test-api")]
+    #[func]
+    fn apply_inputs_for_test(&mut self) {
+        assert!(!self.app.as_ref().is_some_and(Host::active) && !self.base().is_processing());
+        self.apply_pending_actions();
+    }
+
+    fn stop_pipeline(&mut self) {
+        self.mode = None;
+        if let Some(host) = &mut self.app {
+            let _scope = enter_app_scope(self.performance_scope_id);
+            let Frame { app, pipeline } = host.get_mut();
+            if let Some(mut pending) = pipeline.take() {
+                pending.finish(app.world_mut(), Engine::singleton().get_process_frames());
+                pending.report();
+            }
+        }
+    }
+
+    fn advance_pipeline(&mut self) {
+        let frame = Engine::singleton().get_process_frames();
+        let _scope = enter_app_scope(self.performance_scope_id);
+        let Frame { app, pipeline } = self.app.as_mut().unwrap().get_mut();
+        let pipeline = pipeline.as_mut().unwrap();
+        if let Some(_work) = pipeline.finish(app.world_mut(), frame) {
+            observe! {
+                if self.update_history.enabled() {
+                    let end = Instant::now();
+                    let steps = app.world().resource::<FixedStepCount>().0;
+                    self.update_history.finish(end - _work, end, frame, steps);
+                }
+            }
+            app.world_mut().remove_resource::<GodotVisualFrame>();
+        }
+        // Accept this frame's commands only after the previous update finished.
+        self.action_queue.apply(app);
+        Self::update_clock(app);
+        app.insert_resource(GodotVisualFrame);
+        observe! {
+            if self.update_history.enabled() {
+                app.world_mut().resource_mut::<FixedStepCount>().0 = 0;
+            }
+        }
+        pipeline.begin(app.world_mut(), frame);
+        // Delivery can use the completed publication while the next tick runs.
+        self.app.as_mut().unwrap().submit();
+    }
+
     fn apply_pending_actions(&mut self) {
         if let Some(app) = self.app.as_mut() {
-            self.action_queue.apply(app);
+            self.action_queue.apply(&mut app.get_mut().app);
         }
     }
 
@@ -359,6 +415,7 @@ impl BevyApp {
     ///
     /// Use this only for bridge setup. Normal game code should run in Bevy
     /// systems instead of changing the world from a Godot callback.
+    #[track_caller]
     pub fn with_world_mut<F>(&mut self, f: F)
     where
         F: FnOnce(&mut World),
@@ -416,6 +473,7 @@ impl INode for BevyApp {
         register_level_service_on_entry(&base);
         Self {
             app: None,
+            mode: None,
             update_dispatcher: None,
             app_builder: None,
             app_profile_name: None,
@@ -479,6 +537,8 @@ impl INode for BevyApp {
                 self.resolve_node_host(),
             ))
             .insert_non_send(BevyAppIdAllocatorRef::new(self.next_entity_id.clone()));
+        app.world_mut().resource_mut::<IdentityRegistry>().allocator =
+            BevyAppIdAllocatorRef::new(self.next_entity_id.clone());
 
         let Some(app_builder) = self.app_builder else {
             godot_error!(
@@ -507,7 +567,10 @@ impl INode for BevyApp {
         #[cfg(feature = "assets")]
         app.add_plugins(crate::scene::assets::GodotAssetsPlugin);
 
-        self.app = Some(app);
+        if app.world().contains_resource::<FrameOverlap>() {
+            self.mode = Mode::requested();
+        }
+        self.app = Some(Host::new(app));
 
         self.apply_pending_actions();
 
@@ -519,6 +582,7 @@ impl INode for BevyApp {
     }
 
     fn exit_tree(&mut self) {
+        self.stop_pipeline();
         self.action_queue = ActionQueue::default();
         // A node can leave and later re-enter the tree. Drop this run's world
         // so the saved fixed profile can create a new app on the next entry.
@@ -547,9 +611,18 @@ impl INode for BevyApp {
             return;
         }
 
+        if self.app.as_ref().is_some_and(Host::active) {
+            if let Err(error) = catch_unwind(AssertUnwindSafe(|| self.advance_pipeline())) {
+                self.app = None;
+                resume_unwind(error);
+            }
+            return;
+        }
+
         self.apply_pending_actions();
 
-        if let Some(app) = self.app.as_mut() {
+        if let Some(host) = self.app.as_mut() {
+            let Frame { app, pipeline } = host.get_mut();
             Self::update_clock(app);
 
             app.insert_resource(GodotVisualFrame);
@@ -578,6 +651,14 @@ impl INode for BevyApp {
                 }
             }
             app.world_mut().remove_resource::<GodotVisualFrame>();
+            // Initialize the level and its fixed schedules before lending the
+            // world. Scene setup can span several updates and gameplay ticks.
+            if let Some(mode) = self.mode
+                && app.world().get_resource::<State<BevyLifecycleState>>()
+                    .is_none_or(|phase| *phase.get() == BevyLifecycleState::Playing)
+            {
+                *pipeline = Some(Pipeline::new(app.world(), self.performance_scope_id, mode));
+            }
         }
     }
 
@@ -607,5 +688,6 @@ impl INode for BevyApp {
 pub(crate) mod initialization;
 pub(crate) mod jobs;
 pub(crate) mod lifecycle;
+pub(crate) mod pipeline;
 pub(crate) mod scheduling;
 pub(crate) mod subsystem;

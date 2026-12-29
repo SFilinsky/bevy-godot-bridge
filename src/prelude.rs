@@ -23,6 +23,8 @@ pub use crate::entities::prepared_view::{
     PreparedEntityView, PreparedViewReserve, PreparedViewSlot,
 };
 pub use crate::entities::registry::EntityRegistry;
+pub use crate::app::pipeline::FrameOverlap;
+pub use crate::app::pipeline::output::{print_to_host, verbose_output};
 pub use crate::export::FixedEntityExports;
 pub use crate::export::publication::ExportPublication;
 pub use crate::export::queues::source::QueueSource;
