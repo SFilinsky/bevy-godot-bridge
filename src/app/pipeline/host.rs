@@ -1,7 +1,7 @@
 //! While presenting the scene, Godot can use published data. Return the world at the next
 //! update, or sooner if a host query actually needs it. A shared lookup may
 //! collect once, but only exclusive access can start another calculation.
-use super::Pipeline;
+use super::{Pipeline, TickWork};
 use bevy::app::App;
 use std::cell::{Cell, OnceCell};
 use std::panic::Location;
@@ -26,6 +26,15 @@ impl Host {
 
     pub fn active(&self) -> bool {
         self.ready.get().is_none_or(|frame| frame.pipeline.is_some())
+    }
+
+    /// A query can inspect the scene's tick after publication, even if a
+    /// different caller already collected the worker's result.
+    pub fn needs_publication(&self) -> bool {
+        self.ready.get().is_none_or(|frame| {
+            frame.pipeline.as_ref().and_then(|p| p.pending.as_ref())
+                .is_some_and(|update| update.ticks != TickWork::Empty)
+        })
     }
 
     pub fn submit(&mut self) {

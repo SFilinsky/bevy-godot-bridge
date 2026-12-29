@@ -121,13 +121,31 @@ fn first_host_query_collects_once_and_repeated_submissions_do_not_restart() {
     active.begin(app.world_mut(), 10);
     host.submit();
     host.submit();
+    assert!(host.needs_publication());
     assert_eq!(host.get().app.world().id(), id);
+    assert!(host.needs_publication());
     host.submit();
     assert_eq!(host.get().app.world().resource::<Sequence>().threads.len(), 1);
     let Frame { app, pipeline } = host.get_mut();
     let active = pipeline.as_mut().unwrap();
     active.finish(app.world_mut(), 11);
     assert_eq!((active.submitted, active.completed), (1, 1));
+    assert!(!host.needs_publication());
+}
+
+#[test]
+fn catch_up_requires_publication_even_without_a_worker() {
+    let mut host = Host::new(fixture());
+    for (frame, elapsed, pending) in [(1, 0, false), (2, 250, true)] {
+        let Frame { app, pipeline } = host.get_mut();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(elapsed)));
+        let active = pipeline.get_or_insert_with(|| Pipeline::new(app.world(), 9, Mode::Inline));
+        active.begin(app.world_mut(), frame);
+        assert_eq!(host.needs_publication(), pending);
+        let Frame { app, pipeline } = host.get_mut();
+        pipeline.as_mut().unwrap().finish(app.world_mut(), frame + 1);
+        assert!(!host.needs_publication());
+    }
 }
 
 #[test]

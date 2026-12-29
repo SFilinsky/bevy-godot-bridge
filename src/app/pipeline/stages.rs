@@ -5,6 +5,13 @@ use bevy::ecs::schedule::{InternedScheduleLabel, ScheduleLabel};
 use bevy::prelude::{Fixed, Time, Virtual, World};
 use std::mem::swap;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TickWork {
+    Empty,
+    Split,
+    CatchUp,
+}
+
 pub(super) struct Stages {
     before: Vec<InternedScheduleLabel>,
     after: Vec<InternedScheduleLabel>,
@@ -26,7 +33,7 @@ impl Stages {
         }
     }
 
-    pub fn begin(&mut self, world: &mut World) -> bool {
+    pub fn begin(&mut self, world: &mut World) -> TickWork {
         // Time, state transitions and requests must use the original order.
         run(world, &self.before);
         let fixed = world.resource::<Time<Fixed>>();
@@ -35,7 +42,7 @@ impl Stages {
         if due < step || due >= step * 2 {
             // Let Bevy finish every catch-up tick before starting the next one.
             world.run_schedule(RunFixedMainLoop);
-            return false;
+            return if due < step { TickWork::Empty } else { TickWork::CatchUp };
         }
 
         // Let Bevy advance the clock itself. Only stop after reading fixed inputs.
@@ -44,15 +51,15 @@ impl Stages {
         world.run_schedule(RunFixedMainLoop);
         swap(&mut self.tick_start, &mut world.resource_mut::<FixedMainScheduleOrder>().labels);
         assert_eq!(world.resource::<Time<Fixed>>().elapsed(), previous + step);
-        true
+        TickWork::Split
     }
 
     pub fn enter_tick(world: &mut World) {
         *world.resource_mut::<Time>() = world.resource::<Time<Fixed>>().as_generic();
     }
 
-    pub fn finish(&self, world: &mut World, split: bool) {
-        if split {
+    pub fn finish(&self, world: &mut World, ticks: TickWork) {
+        if ticks == TickWork::Split {
             run(world, &self.tick_end);
             *world.resource_mut::<Time>() = world.resource::<Time<Virtual>>().as_generic();
         }

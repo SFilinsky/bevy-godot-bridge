@@ -405,6 +405,18 @@ impl BevyApp {
         result
     }
 
+    /// Read on the scene thread. A view that needs the next tick joins
+    /// the next input batch, after that tick's results have been published.
+    /// Mutable access is for registering queries. Send changes as commands.
+    pub fn read_when_ready(&mut self, read: impl FnOnce(&mut World) + 'static) {
+        let Some(host) = &mut self.app else { return };
+        if host.needs_publication() {
+            self.action_queue.input(read);
+        } else {
+            read(host.get_mut().app.world_mut());
+        }
+    }
+
     /// Capture values now and apply them in submission order before the next update.
     /// Conversion stays on the Godot thread, so snapshots may own Godot values.
     pub fn enqueue_input(&mut self, input: impl FnOnce(&mut World) + 'static) {

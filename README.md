@@ -38,8 +38,15 @@ only touch data safe to use on that thread. An event must capture values
 while the source exists, including its identity. The captured snapshot must
 be safe to share across threads. The scene drains completed events and
 action replies without borrowing the running world. Use `enqueue_input`
-for runtime commands. Use the existing published values for display. A raw
-world query can see gameplay before the corresponding scene update.
+for runtime commands. Use the existing published values for display.
+
+For an occasional read that needs the world, such as a selected route,
+use `BevyApp::read_when_ready`. It reads immediately when no tick awaits
+publication. Otherwise the host reads after finishing that tick, even
+if another caller already collected the worker. Return owned values
+and defer any callback until the app borrow ends. Discard a reply if
+its selection changed. A raw world query can wait for gameplay and see
+a result before the corresponding scene update.
 
 Set `BEVY_FRAME_TRACE=1` for individual split ticks. `issued` and `presented`
 are process frame numbers. `update` counts requests since activation.

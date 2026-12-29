@@ -7,7 +7,7 @@ mod stages;
 mod tests;
 mod worker;
 
-use self::stages::Stages;
+use self::stages::{Stages, TickWork};
 use self::worker::{Timing, Worker};
 use bevy::app::{App, FixedUpdate};
 use bevy::ecs::schedule::ApplyDeferred;
@@ -41,7 +41,7 @@ impl Mode {
 struct Pending {
     frame: u64,
     prefix: Duration,
-    split: bool,
+    ticks: TickWork,
     timing: Option<Timing>,
 }
 
@@ -98,14 +98,14 @@ impl Pipeline {
     pub fn begin(&mut self, world: &mut World, frame: u64) {
         assert!(self.pending.is_none());
         let start = Instant::now();
-        let split = self.stages.begin(world);
+        let ticks = self.stages.begin(world);
         self.submitted += 1;
-        self.pending = Some(Pending { frame, prefix: start.elapsed(), split, timing: None });
+        self.pending = Some(Pending { frame, prefix: start.elapsed(), ticks, timing: None });
     }
 
     pub fn submit(&mut self, world: &mut World) {
         let Some(pending) = &mut self.pending else { return };
-        if !pending.split || pending.timing.is_some() {
+        if pending.ticks != TickWork::Split || pending.timing.is_some() {
             return;
         }
         let Some(worker) = &mut self.worker else { return };
@@ -129,7 +129,7 @@ impl Pipeline {
         // The inline comparison uses the same schedule and input cutoff.
         let timing = match pending.timing {
             Some(timing) => timing,
-            None if pending.split => {
+            None if pending.ticks == TickWork::Split => {
                 self.inline_fallbacks += u64::from(self.worker.is_some());
                 Stages::enter_tick(world);
                 let start = Instant::now();
@@ -139,11 +139,11 @@ impl Pipeline {
             None => Timing::default(),
         };
         let start = Instant::now();
-        self.stages.finish(world, pending.split);
+        self.stages.finish(world, pending.ticks);
         let suffix = start.elapsed();
         self.completed += 1;
         assert_eq!(self.submitted, self.completed);
-        if pending.split {
+        if pending.ticks == TickWork::Split {
             self.ticks += 1;
             if let Some(wait) = timing.wait {
                 self.waits += 1;
