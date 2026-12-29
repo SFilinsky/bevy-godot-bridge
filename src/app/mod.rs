@@ -235,9 +235,7 @@ impl BevyApp {
 
     fn apply_pending_actions(&mut self) {
         if let Some(app) = self.app.as_mut() {
-            for a in self.action_queue.drain() {
-                a.apply(app);
-            }
+            self.action_queue.apply(app);
         }
     }
 
@@ -349,6 +347,12 @@ impl BevyApp {
         }
 
         result
+    }
+
+    /// Capture values now and apply them in submission order before the next update.
+    /// Conversion stays on the Godot thread, so snapshots may own Godot values.
+    pub fn enqueue_input(&mut self, input: impl FnOnce(&mut World) + 'static) {
+        self.action_queue.input(input);
     }
 
     /// Runs a closure with mutable access to this Bevy world's data.
@@ -515,6 +519,7 @@ impl INode for BevyApp {
     }
 
     fn exit_tree(&mut self) {
+        self.action_queue = ActionQueue::default();
         // A node can leave and later re-enter the tree. Drop this run's world
         // so the saved fixed profile can create a new app on the next entry.
         self.app = None;

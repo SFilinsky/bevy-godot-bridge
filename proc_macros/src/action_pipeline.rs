@@ -650,15 +650,15 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 publication: Option<Weak<ExportPublication>>,
             }
 
-            #[derive(Resource, Default, Debug)]
-            struct ActionInstanceSeq {
-                next: ActionInstanceId,
-            }
+            use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+            // Both the headless caller and the scene can issue orders in this app.
+            #[derive(Resource, Clone, Default, Debug)]
+            struct ActionInstanceSeq(Arc<AtomicU64>);
 
             impl ActionInstanceSeq {
-                fn next(&mut self) -> ActionInstanceId {
-                    self.next = self.next.wrapping_add(1);
-                    self.next
+                fn next(&self) -> ActionInstanceId {
+                    self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
                 }
             }
 
@@ -672,7 +672,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
             }
 
             fn enqueue_requests_for_app(app: &mut Gd<BevyApp>, reqs: Vec<ApiRequest>) {
-                app.bind_mut().with_world_mut(|world| {
+                app.bind_mut().enqueue_input(move |world| {
                     world.non_send_mut::<ApiRequestQueue>().q.extend(reqs);
                 });
             }
@@ -683,14 +683,6 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                     drained.extend(world.non_send_mut::<ApiResponseQueue>().q.drain(..));
                 });
                 drained
-            }
-
-            fn next_action_instance_id_for_app(app: &mut Gd<BevyApp>) -> ActionInstanceId {
-                let mut id = 0;
-                app.bind_mut().with_world_mut(|world| {
-                    id = world.resource_mut::<ActionInstanceSeq>().next();
-                });
-                id
             }
 
             #[derive(Debug, Clone)]
@@ -1016,7 +1008,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
             #[derive(SystemParam)]
             pub struct #subsystem_name<'w, 's> {
                 pub manager: ResMut<'w, Manager>,
-                sequence: ResMut<'w, ActionInstanceSeq>,
+                sequence: Res<'w, ActionInstanceSeq>,
                 subsystems: ParamSet<'w, 's, ( #( #action_subsystem_paramset_types, )* )>,
             }
 
@@ -1468,6 +1460,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 #[base]
                 base: Base<Node>,
                 bevy_app: Option<Gd<BevyApp>>,
+                sequence: Option<ActionInstanceSeq>,
                 instances_by_action_instance_id: HashMap<ActionInstanceId, Gd<#instance_name>>,
                 instances_by_execution_id: HashMap<ExecutionId, Gd<#instance_name>>,
                 static_data_cache: Option<Gd<StaticDataDto>>,
@@ -1511,6 +1504,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                 }
 
                 fn exit_tree(&mut self) {
+                    self.sequence = None;
                     self.response_publication = None;
                     for instance in self.instances_by_action_instance_id.values() {
                         if let Some(updates) = &instance.bind().updates { updates.clear(); }
@@ -1527,6 +1521,7 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                     if self.response_publication.is_some() { return; }
                     let Some(mut app) = self.bevy_app.clone() else { return; };
                     if !app.bind().is_initialized() { return; }
+                    self.sequence = Some(app.bind().get_app().unwrap().world().resource::<ActionInstanceSeq>().clone());
                     let host = self.base().clone();
                     let Some(mut dispatcher) = UpdateDispatcher::resolve(&host) else { return; };
                     let id = self.to_gd().instance_id();
@@ -1654,7 +1649,11 @@ fn expand_spec(spec: Spec) -> proc_macro2::TokenStream {
                         panic!("[{}] start() called before BevyApp binding", #action_name);
                     };
 
-                    let action_instance_id = next_action_instance_id_for_app(&mut app);
+                    let sequence = self.sequence.get_or_insert_with(|| {
+                        app.bind().get_app().expect("start requires an initialized app")
+                            .world().resource::<ActionInstanceSeq>().clone()
+                    });
+                    let action_instance_id = sequence.next();
                     let instance = #instance_name::new_with_instance_id(action_instance_id, app.clone());
                     self.instances_by_action_instance_id
                         .insert(action_instance_id, instance.clone());

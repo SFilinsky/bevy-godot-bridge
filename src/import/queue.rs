@@ -68,7 +68,7 @@ impl<C: DataTransferConfig + 'static> ImportQueue<C> {
 
         // Hand the captured requests to this app without converting them yet.
         let snapshot_list = take(&mut self.pending_list);
-        app.bind_mut().with_world_mut(|world| {
+        app.bind_mut().enqueue_input(move |world| {
             world.init_non_send::<PendingImports<C>>();
             world
                 .non_send_mut::<PendingImports<C>>()
